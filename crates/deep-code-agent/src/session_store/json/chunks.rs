@@ -236,18 +236,35 @@ fn remove_referenced(
     directory: &Dir,
     candidates: &mut std::collections::HashSet<String>,
 ) -> Result<(), SessionStoreError> {
+    mark_indexes(directory, candidates, false)?;
+    if !candidates.is_empty() {
+        match directory.open_dir_nofollow(cleanup::WORK) {
+            Ok(queue) => mark_indexes(&queue, candidates, true)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(store_io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn mark_indexes(
+    directory: &Dir,
+    candidates: &mut std::collections::HashSet<String>,
+    journals_only: bool,
+) -> Result<(), SessionStoreError> {
     for entry in directory.entries().map_err(store_io)? {
-        let entry = entry.map_err(store_io)?;
-        let name = PathBuf::from(entry.file_name());
-        if name.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        let Some(stem) = name.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
+        let name = entry.map_err(store_io)?.file_name();
+        let name = if cleanup::journal_index(&name) {
+            PathBuf::from(name)
+        } else {
+            if journals_only {
+                continue;
+            }
+            let Some(name) = reference_file_name(directory, name) else {
+                continue;
+            };
+            name
         };
-        if validate_session_id(stem).is_err() {
-            continue;
-        }
         let (raw, too_large) = read_index(directory, name.as_os_str()).map_err(store_io)?;
         if too_large {
             return Err(invalid(&name, "index exceeds its byte limit"));

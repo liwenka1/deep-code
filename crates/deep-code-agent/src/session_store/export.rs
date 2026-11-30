@@ -2,7 +2,7 @@
 //! host-authenticated transcript, never the surrounding workspace or checkpoints.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -24,30 +24,26 @@ impl JsonSessionStore {
     /// Export every regular session in this store. Listing filenames here does
     /// not apply the session picker's recent-record window.
     pub fn export_all_bundles(&self, destination: &Path) -> Result<usize, SessionStoreError> {
-        let workspace =
-            crate::pinned_dir::open_canonical(self.workspace_path()).map_err(io_error)?;
-        let sessions = workspace
-            .open_dir_nofollow(".deep-code")
-            .and_then(|state| state.open_dir_nofollow("sessions"))
-            .map_err(io_error)?;
-        let mut count = 0;
+        let sessions = self.index_directory();
+        let mut ids = HashSet::new();
         for entry in sessions.entries().map_err(io_error)? {
             let entry = entry.map_err(io_error)?;
             if !entry.file_type().map_err(io_error)?.is_file() {
                 continue;
             }
-            let name = PathBuf::from(entry.file_name());
-            if name.extension().is_none_or(|extension| extension != "json") {
+            let Some(name) = super::json::session_file_name(sessions, entry.file_name()) else {
                 continue;
-            }
+            };
             let id = name
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .ok_or_else(|| export_error("invalid session filename"))?;
-            self.export_bundle(&SessionId::parse(id)?, destination)?;
-            count += 1;
+            let id = SessionId::parse(id)?;
+            if ids.insert(id.clone()) {
+                self.export_bundle(&id, destination)?;
+            }
         }
-        Ok(count)
+        Ok(ids.len())
     }
 
     /// Export a verified transcript and its referenced images/output into an
@@ -101,13 +97,20 @@ impl JsonSessionStore {
             in_flight_bytes: 0,
             cancel,
         };
+        // Copy observations and stage archive records before taking the destination
+        // lock. A single anonymous spool bounds memory across long archive chains.
+        let mut staged = None;
         self.visit_archives(&record.entries, cancel, |mut archive| {
             if complete_history {
                 super::restore::require_original_history(&archive.entries)?;
             }
             exporter.entries(&mut archive.entries)?;
             archive.workspace.clone_from(&destination);
-            target.save_archive(&mut archive)?;
+            let writer = match &mut staged {
+                Some(writer) => writer,
+                None => staged.insert(BufWriter::new(tempfile::tempfile().map_err(io_error)?)),
+            };
+            serde_json::to_writer(writer, &archive).map_err(|e| export_error(e.to_string()))?;
             Ok(ControlFlow::Continue(()))
         })?;
         exporter.entries(&mut record.entries)?;
@@ -117,7 +120,18 @@ impl JsonSessionStore {
         record.extra_roots_mac = None;
         record.checkpoints.clear();
         record.record_mac = None;
-        target.save(&mut record)?;
+        let mut staged = staged
+            .map(|writer| writer.into_inner().map_err(|e| io_error(e.into_error())))
+            .transpose()?;
+        target.publish_export(&mut record, cancel, |primary| {
+            if let Some(file) = &mut staged {
+                file.rewind().map_err(io_error)?;
+                let archives = serde_json::Deserializer::from_reader(BufReader::new(file))
+                    .into_iter::<SessionRecord>();
+                target.publish_archives(primary, cancel, archives)?;
+            }
+            Ok(())
+        })?;
         Ok(record)
     }
 }

@@ -237,6 +237,10 @@ pub struct SessionRecord {
     #[serde(deserialize_with = "deserialize_format_version")]
     pub format_version: u32,
     pub id: SessionId,
+    /// For an export whose original destination ID was deleted. Signed with
+    /// the record so later exports can update the same live replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) export_origin: Option<SessionId>,
     pub workspace: PathBuf,
     /// Extra writable roots granted at launch (`--add-dir`), canonical. Kept in
     /// the record so `-c`/`--resume` restores the same boundary the session was
@@ -334,6 +338,7 @@ impl SessionRecord {
         Self {
             format_version: SESSION_FORMAT_VERSION,
             id: new_session_id(),
+            export_origin: None,
             workspace,
             extra_roots: Vec::new(),
             extra_roots_mac: None,
@@ -427,6 +432,15 @@ pub enum SessionStoreError {
     Cancelled,
     #[error("session '{id}' was not found")]
     NotFound { id: String },
+    #[error("session '{id}' was deleted; a stale save cannot recreate it")]
+    Deleted { id: String },
+    #[error("deletion of session '{id}' is incomplete: {detail}; retry session delete")]
+    DeletionIncomplete { id: String, detail: String },
+    #[error("session storage I/O failed: {source}")]
+    AllocationFailed {
+        #[source]
+        source: std::io::Error,
+    },
     #[error("session storage I/O failed: {message}")]
     Io { message: String },
     #[error("session storage serialization failed: {message}")]
@@ -455,6 +469,8 @@ pub enum SessionStoreError {
 /// the destination and validation metadata to the encoded body: callers cannot
 /// hand a backend arbitrary JSON or a mismatching session id.
 pub struct PreparedSession {
+    archive_head: Option<SessionId>,
+    checkpoint_ids: Vec<crate::CheckpointId>,
     id: SessionId,
     json: String,
     entry_count: usize,
@@ -498,6 +514,12 @@ pub(crate) fn prepare_record(
         }
     })?;
     Ok(PreparedSession {
+        archive_head: json::archive_id(&record.entries).ok().flatten(),
+        checkpoint_ids: record
+            .checkpoints
+            .iter()
+            .map(|point| point.id.clone())
+            .collect(),
         id: record.id.clone(),
         json,
         entry_count: record.entries.len(),

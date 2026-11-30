@@ -1,9 +1,11 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -12,18 +14,19 @@ use walkdir::WalkDir;
 use crate::session_store::StoreLock;
 use crate::tool::ToolError;
 
+mod cleanup;
 mod fork;
+pub(crate) use cleanup::RetiredCheckpoints;
 
-const CHECKPOINT_DIR: &str = ".deep-code/checkpoints";
+const CHECKPOINTS_DIR: &str = "checkpoints";
 /// `.deep-code` and `checkpoints` inside it — the levels deep-code owns.
 const OWNED_STORAGE_DIRS: usize = 2;
-/// Directories a checkpoint never copies (and `restore` never
-/// clears), because they are generated, vendored or dependency trees a user
+/// Directories excluded from new checkpoints because they are usually
+/// generated, vendored or dependency trees a user
 /// does not edit by hand — copying them is what turned a 20k-source workspace
 /// with a 100k-file `.venv`/`build`/`dist` beside it into a 16-second stall per
-/// turn. Skipping is a pure function of the path name so snapshot and restore
-/// stay symmetric by construction (`should_skip` is read by both): whatever a
-/// snapshot omits, restore keeps rather than deletes.
+/// turn. In these directories restore overlays only entries actually captured
+/// in the selected checkpoint, including entries from older capture policies.
 ///
 /// These names are unambiguous — a `.venv`, `__pycache__` or `node_modules` at
 /// ANY depth is generated — so they are matched on every path component. The
@@ -138,7 +141,7 @@ impl CheckpointStore {
                 ),
             )
         })?;
-        let storage_root = canonical.join(CHECKPOINT_DIR);
+        let storage_root = canonical.join(".deep-code").join(CHECKPOINTS_DIR);
         // Both levels of `.deep-code/checkpoints` are ours and must be real
         // directories: `create_dir_all` follows a symlink at either one, and
         // every snapshot of the whole workspace is written under here.
@@ -245,12 +248,10 @@ impl CheckpointStore {
         // invisible to `list`/`restore` and costs only disk; it is deliberately
         // not swept here, because another process in the same workspace could be
         // mid-snapshot and its staging dir is none of our business.
-        let dest = self.storage_root.join(&id);
         let staging = self.storage_root.join(format!(".staging_{id}"));
         match copy_tree(
             &self.workspace,
             &staging,
-            CopyMode::Snapshot,
             Some(MAX_SNAPSHOT_ENTRIES),
             cancel,
         ) {
@@ -274,9 +275,24 @@ impl CheckpointStore {
                 return Err(error);
             }
         }
-        if let Err(error) = fs::rename(&staging, &dest) {
+        // All newly published snapshots have a lock that remains usable when
+        // the collection later becomes read-only.
+        let publish = (|| {
+            let storage = self.open_storage()?;
+            let _lock = StoreLock::acquire(&storage, true, Some(cancel))
+                .map_err(|error| ToolError::exec_failed("checkpoint", error.to_string()))?;
+            StoreLock::provision_purge(&storage)
+                .map_err(|error| checkpoint_error("reserve checkpoint purge lock", error))?;
+            storage
+                .rename(staging.file_name().expect("staging name"), &storage, &id)
+                .map_err(|error| checkpoint_error("publish snapshot", error))
+        })();
+        if let Err(error) = publish {
             let _ = fs::remove_dir_all(&staging);
-            return Err(checkpoint_error("publish snapshot", error));
+            if cancel.is_cancelled() {
+                return Ok(SnapshotOutcome::Skipped(SnapshotSkip::Cancelled));
+            }
+            return Err(error);
         }
         let prune_warnings = self
             .prune_old_snapshots()
@@ -285,32 +301,6 @@ impl CheckpointStore {
             id: CheckpointId(id),
             prune_warnings,
         })
-    }
-
-    /// Best-effort retention: delete the oldest snapshot directories (by the
-    /// trailing millisecond timestamp in their names) beyond `max_snapshots`.
-    /// Failures are returned as warnings, never propagated — a full disk must
-    /// not fail the snapshot that just succeeded.
-    fn prune_old_snapshots(&self) -> Result<Vec<String>, ToolError> {
-        let mut warnings = Vec::new();
-        if self.max_snapshots == 0 {
-            return Ok(warnings);
-        }
-        let directory = self.open_storage()?;
-        let _lock = StoreLock::acquire(&directory, true, None)
-            .map_err(|error| ToolError::exec_failed("checkpoint", error.to_string()))?;
-        let mut ids = Self::list_in(&directory)?;
-        if ids.len() <= self.max_snapshots {
-            return Ok(warnings);
-        }
-        ids.sort_by_key(|id| snapshot_timestamp(&id.0));
-        let excess = ids.len() - self.max_snapshots;
-        for id in ids.into_iter().take(excess) {
-            if let Err(error) = directory.remove_dir_all(&id.0) {
-                warnings.push(format!("checkpoint prune failed for {}: {error}", id.0));
-            }
-        }
-        Ok(warnings)
     }
 
     /// Restore, returning the workspace-relative paths `clear` deliberately
@@ -322,33 +312,33 @@ impl CheckpointStore {
     /// and an entry with no snapshot representation (a FIFO, socket or device
     /// node). "Restored, except for these" is the true sentence.
     ///
-    /// The `SKIP_DIRS` (`.git`, `node_modules`, `target`, `.deep-code`) are
-    /// kept too, but deliberately NOT in this list: they are never snapshotted,
-    /// so they are kept on *every* restore, and naming them each time would be
-    /// noise rather than news. The returned list is only the entries a user
-    /// would be surprised to find unrestored.
+    /// Generated paths omitted by the selected checkpoint are kept silently.
+    /// An older checkpoint can contain paths that current captures exclude.
+    /// Restore replays those entries and preserves their uncaptured neighbors.
     pub fn restore(&self, id: &CheckpointId) -> Result<Vec<String>, ToolError> {
         validate_checkpoint_id(id)?;
         // Restore CLEARS the workspace before copying, so a storage root swapped
         // for a symlink would clear the tree and then copy the link target into
         // it. Re-validate before touching anything (see `ensure_owned_storage`).
         self.ensure_owned_storage()?;
-        let source = self.storage_root.join(&id.0);
-        // `symlink_metadata`, not `is_dir()`: the latter follows links, and
-        // the storage root sits INSIDE the workspace where the model can write.
-        // A checkpoint id pointing at a symlink would have `restore` clear the
-        // workspace and then copy the link's target into it. `list()` already
-        // uses the non-following `DirEntry::file_type`, so such an entry never
-        // appears there — the two now agree.
-        if !source
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_dir())
-        {
-            return Err(ToolError::exec_failed(
-                "checkpoint",
-                format!("checkpoint '{}' does not exist", id.0),
-            ));
-        }
+        let workspace = crate::pinned_dir::open_canonical(&self.workspace)
+            .map_err(|error| checkpoint_error("open restore workspace", error))?;
+        let storage = workspace
+            .open_dir_nofollow(".deep-code")
+            .and_then(|state| state.open_dir_nofollow(CHECKPOINTS_DIR))
+            .map_err(|error| checkpoint_error("open checkpoint storage", error))?;
+        self.restore_from_storage(&workspace, storage, id)
+    }
+
+    fn restore_from_storage(
+        &self,
+        workspace: &Dir,
+        storage: Dir,
+        id: &CheckpointId,
+    ) -> Result<Vec<String>, ToolError> {
+        let checkpoint = fork::OpenCheckpoint::open(storage, id, None)?;
+        let staged = checkpoint.stable_source(id, &self.workspace)?;
+        let source = staged.as_ref().map_or(&checkpoint.source, |(dir, _)| dir);
         // Clear-then-copy is not atomic: a failure in between (a Windows file
         // lock on an open binary, a full disk) leaves the workspace part-cleared
         // and part-restored. The snapshot itself is untouched and still valid, so
@@ -361,7 +351,7 @@ impl CheckpointStore {
         // failed and nothing told them their workspace had just been partly
         // emptied.
         let mut kept = Vec::new();
-        clear_workspace_contents(&self.workspace, &source, &mut kept).map_err(|error| {
+        clear_workspace_contents(workspace, source, &mut kept).map_err(|error| {
             ToolError::exec_failed(
                 "checkpoint",
                 format!(
@@ -372,25 +362,10 @@ impl CheckpointStore {
                 ),
             )
         })?;
-        // Restore is never budgeted or cancelled — a partial restore is worse
-        // than a slow one — so pass no budget and a token that never fires.
-        copy_tree(
-            &source,
-            &self.workspace,
-            CopyMode::Restore,
-            None,
-            &CancellationToken::new(),
-        )
-        .map_err(|error| {
-            ToolError::exec_failed(
-                "checkpoint",
-                format!(
-                    "{}; the workspace is partially restored. Snapshot '{}' is intact — \
-                     re-run the restore to finish it.",
-                    error.message(),
-                    id.0
-                ),
-            )
+        fork::copy_in_place(source, workspace).map_err(|error| {
+            ToolError::exec_failed("checkpoint", format!(
+                "{error}; the workspace is partially restored. Snapshot '{}' is intact — re-run the restore to finish it.", id.0
+            ))
         })?;
         kept.sort();
         Ok(kept)
@@ -442,7 +417,7 @@ impl CheckpointStore {
 /// Whether `name` is a directory name `snapshot()` produced: a
 /// `{label}_{millis}` whose final `_`-separated component is a non-empty run of
 /// ASCII digits, and which is otherwise a valid single-component id.
-fn is_snapshot_name(name: &str) -> bool {
+pub(crate) fn is_snapshot_name(name: &str) -> bool {
     validate_checkpoint_id(&CheckpointId(name.to_string())).is_ok()
         && name
             .rsplit_once('_')
@@ -516,6 +491,30 @@ fn should_skip(rel: &Path) -> bool {
     )
 }
 
+// These are live store and repository internals, including on case-folding volumes.
+fn restore_reserved(parent: &Dir, name: &std::ffi::OsStr) -> io::Result<bool> {
+    for reserved in [".deep-code", ".git"] {
+        if name == reserved {
+            return Ok(true);
+        }
+        if name.is_ascii() && !name.eq_ignore_ascii_case(reserved) {
+            continue;
+        }
+        let reserved = match parent.symlink_metadata(reserved) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        match parent.symlink_metadata(name) {
+            Ok(actual) if crate::pinned_dir::same_file(&actual, &reserved) => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 /// What the snapshot is able to record for one directory entry.
 ///
 /// Both halves of `restore` ask this one function, because the invariant that
@@ -526,7 +525,7 @@ enum Entry {
     Dir,
     File,
     /// FIFO, unix socket, device node. `copy_tree` has no representation for
-    /// these, so `clear_dir_contents` must not remove them either. The two
+    /// these, so `clear_workspace_contents` must not remove them either. The two
     /// chains used to disagree here by accident: the copy side ended in a
     /// guarded `else if is_file()`, the clear side in a bare `else` that
     /// unlinked whatever was left. A dev server's socket in the workspace was
@@ -536,33 +535,21 @@ enum Entry {
     Uncapturable,
 }
 
-fn classify(file_type: &fs::FileType) -> Entry {
-    if file_type.is_symlink() {
+fn classify(is_symlink: bool, is_dir: bool, is_file: bool) -> Entry {
+    if is_symlink {
         Entry::Symlink
-    } else if file_type.is_dir() {
+    } else if is_dir {
         Entry::Dir
-    } else if file_type.is_file() {
+    } else if is_file {
         Entry::File
     } else {
         Entry::Uncapturable
     }
 }
 
-/// Which direction [`copy_tree`] is running in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CopyMode {
-    /// workspace → staging. `dest` is a freshly created private directory, and
-    /// [`SKIP_DIRS`] is applied.
-    Snapshot,
-    /// snapshot → workspace. `dest` is the live workspace, which may still hold
-    /// entries `clear_workspace_contents` deliberately kept.
-    Restore,
-}
-
 fn copy_tree(
     source: &Path,
     dest: &Path,
-    mode: CopyMode,
     budget: Option<usize>,
     cancel: &CancellationToken,
 ) -> Result<CopyStatus, ToolError> {
@@ -589,7 +576,7 @@ fn copy_tree(
         if rel.as_os_str().is_empty() {
             continue;
         }
-        if mode == CopyMode::Snapshot && should_skip(rel) {
+        if should_skip(rel) {
             // Prune, don't just `continue`: a bare `continue` still descends.
             // Every snapshot therefore walked all of `node_modules`,
             // `target` and `.git` — and, because snapshots live at
@@ -603,49 +590,21 @@ fn copy_tree(
             }
             continue;
         }
-        if mode == CopyMode::Snapshot {
-            copied += 1;
-            // Budget first: an over-budget tree must not also pay a full copy.
-            if budget.is_some_and(|limit| copied > limit) {
-                return Ok(CopyStatus::Aborted);
-            }
-            if copied.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancel.is_cancelled() {
-                return Ok(CopyStatus::Aborted);
-            }
+        copied += 1;
+        // Budget first: an over-budget tree must not also pay a full copy.
+        if budget.is_some_and(|limit| copied > limit) {
+            return Ok(CopyStatus::Aborted);
+        }
+        if copied.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancel.is_cancelled() {
+            return Ok(CopyStatus::Aborted);
         }
         let target = dest.join(rel);
         let file_type = entry.file_type();
-        // Never write THROUGH something that is not a plain file or directory,
-        // standing where the snapshot has content. `clear` is supposed to have
-        // removed any such entry already (see `clear_dir_contents`); this is
-        // the second half of the same invariant, stated where the write
-        // actually happens.
-        //
-        // The set is [`Entry::Symlink`] and [`Entry::Uncapturable`], asked
-        // through `classify` rather than spelled again — an `is_symlink()` test
-        // here was narrower than the arm it is guarding and let the whole
-        // FIFO/socket/device family through. `create_dir_all` and `fs::copy`
-        // follow a reparse point; `fs::copy` onto a FIFO *blocks* until a
-        // reader appears and onto a socket fails, neither of which the write
-        // side has any business discovering.
-        if mode == CopyMode::Restore
-            && let Ok(meta) = target.symlink_metadata()
-            && matches!(
-                classify(&meta.file_type()),
-                Entry::Symlink | Entry::Uncapturable
-            )
-        {
-            return Err(checkpoint_error(
-                "restore",
-                std::io::Error::other(format!(
-                    "{} is not a plain file or directory, and the snapshot has \
-                     content for that path; refusing to write through it. \
-                     Remove it and re-run the restore.",
-                    target.display()
-                )),
-            ));
-        }
-        match classify(&file_type) {
+        match classify(
+            file_type.is_symlink(),
+            file_type.is_dir(),
+            file_type.is_file(),
+        ) {
             // Preserve the link itself, not its referent: a workspace symlink
             // must survive snapshot → clear → restore instead of being
             // silently dropped.
@@ -669,7 +628,7 @@ fn copy_tree(
                 }
             }
             // Nothing recorded here, so nothing may be deleted either:
-            // `clear_dir_contents` keeps both of these under the same rule —
+            // `clear_workspace_contents` keeps both of these under the same rule —
             // removable only where the snapshot covers the path, because only
             // then is there something to put back.
             Entry::Symlink | Entry::Uncapturable => {}
@@ -718,11 +677,15 @@ fn copy_file_retrying(source: &Path, dest: &Path) -> std::io::Result<u64> {
         // rather than rewrites them, but the length is the same.
         return source.metadata().map(|meta| meta.len());
     }
+    retry_sharing_violation(|| fs::copy(source, dest))
+}
+
+fn retry_sharing_violation<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     const BACKOFF_MS: &[u64] = &[10, 30, 100, 300];
     let mut attempt = 0;
     loop {
-        match fs::copy(source, dest) {
-            Ok(bytes) => return Ok(bytes),
+        match operation() {
+            Ok(value) => return Ok(value),
             Err(error) => {
                 let transient = matches!(error.raw_os_error(), Some(32) | Some(33));
                 match BACKOFF_MS.get(attempt) {
@@ -743,6 +706,7 @@ fn copy_file_retrying(source: &Path, dest: &Path) -> std::io::Result<u64> {
 #[cfg(target_os = "macos")]
 mod cow {
     use std::ffi::CString;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
@@ -764,6 +728,39 @@ mod cow {
         };
         unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) == 0 }
     }
+
+    pub(super) fn clone_into(
+        source: &cap_std::fs::File,
+        parent: &cap_std::fs::Dir,
+        name: &Path,
+    ) -> bool {
+        let Ok(name) = CString::new(name.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // Both handles refer to the directories/files selected by the restore.
+        unsafe { libc::fclonefileat(source.as_raw_fd(), parent.as_raw_fd(), name.as_ptr(), 0) == 0 }
+    }
+
+    pub(super) fn copy_metadata_and_data(
+        source: &cap_std::fs::File,
+        dest: &cap_std::fs::File,
+    ) -> std::io::Result<()> {
+        let flags = libc::COPYFILE_METADATA | libc::COPYFILE_DATA;
+        // A null state asks fcopyfile to manage its own state.
+        let copied = unsafe {
+            libc::fcopyfile(
+                source.as_raw_fd(),
+                dest.as_raw_fd(),
+                std::ptr::null_mut(),
+                flags,
+            )
+        };
+        if copied == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -783,6 +780,10 @@ mod cow {
     /// it means reflink is simply unavailable there rather than misbehaving.
     const FICLONE: libc::c_ulong = 0x4004_9409;
 
+    pub(super) fn clone_content(source: &impl AsRawFd, dest: &impl AsRawFd) -> bool {
+        unsafe { libc::ioctl(dest.as_raw_fd(), FICLONE as _, source.as_raw_fd()) == 0 }
+    }
+
     /// btrfs/XFS reflink via the `FICLONE` ioctl. Unlike macOS `clonefile`,
     /// this clones content only, so the source's permission bits are applied
     /// afterwards (fs::copy preserves them; the clone path must too — a
@@ -794,7 +795,7 @@ mod cow {
         let Ok(dst) = File::create(dest) else {
             return false;
         };
-        let cloned = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0;
+        let cloned = clone_content(&src, &dst);
         drop(dst);
         if !cloned {
             // ext4 etc.: remove the empty dest so the fs::copy fallback starts
@@ -837,7 +838,7 @@ const fn snapshot_can_capture_symlink() -> bool {
 ///
 /// Flipping it true on a non-unix target would make the arm match while its
 /// body compiles away: `copy_tree` would record nothing while
-/// `clear_dir_contents` started deleting every workspace symlink — precisely
+/// `clear_workspace_contents` started deleting every workspace symlink — precisely
 /// the "deletes more than it stores" disagreement whose last instance was a P0.
 /// So the pairing is asserted at compile time rather than described in a
 /// comment: a Windows symlink capability has to bring a Windows body with it.
@@ -847,141 +848,90 @@ const _: () = assert!(
      symlink arm compiles to nothing; give it a body for this platform first"
 );
 
-/// Empty the workspace of everything [`copy_tree`] put into the snapshot — and
-/// of nothing else.
-///
-/// Symmetry with the snapshot side is the entire contract here: this may
-/// delete only what `restore` is able to write back. It used to break that
-/// twice, in both directions.
-///
-/// 1. `should_skip` excludes [`SKIP_DIRS`] at **any** depth (and
-///    [`SKIP_DIRS_TOP_LEVEL`] at the root only), while this loop compared only
-///    the top-level entry name. So `sub/.git` never entered the snapshot and
-///    `fs::remove_dir_all(sub)` deleted it regardless — a vendored git clone
-///    (normally gitignored, so `git` itself cannot recover it) lost its whole
-///    history, and `restore` still reported success. The walk below asks
-///    `should_skip` about the same relative path the snapshot side judges, so the
-///    two sets are the same set by construction.
-/// 2. Windows symlinks: see the `Entry::Symlink` arm.
-/// 3. Entries with no snapshot representation at all: see [`Entry::Uncapturable`].
+/// Clear the live tree for replay. Within paths excluded by the current capture
+/// policy, remove only entries represented by this particular checkpoint. Any
+/// uncapturable live object without a replacement is kept and reported.
 fn clear_workspace_contents(
-    workspace: &Path,
-    snapshot: &Path,
+    workspace: &Dir,
+    snapshot: &Dir,
     report: &mut Vec<String>,
 ) -> Result<(), ToolError> {
-    clear_dir_contents(workspace, snapshot, workspace, report).map(|_| ())
-}
-
-/// Returns whether anything under `dir` was deliberately KEPT, which is what
-/// tells the caller not to remove `dir` itself: a directory holding a skipped
-/// `.git` must survive to hold it.
-fn clear_dir_contents(
-    workspace: &Path,
-    snapshot: &Path,
-    dir: &Path,
-    report: &mut Vec<String>,
-) -> Result<bool, ToolError> {
-    let mut kept = false;
-    for entry in fs::read_dir(dir).map_err(|error| checkpoint_error("read workspace", error))? {
-        let entry = entry.map_err(|error| checkpoint_error("read workspace entry", error))?;
-        let path = entry.path();
-        // Judged on the path relative to the workspace root, exactly as
-        // `copy_tree` judges it — not on the bare entry name.
-        //
-        // Keeping is the fail-safe answer when the path cannot be judged at
-        // all. The old `unwrap_or(&path)` fell back to the ABSOLUTE path, and
-        // `Path::join` with an absolute path discards the base — so
-        // `snapshot.join(relative)` became the workspace entry itself, whose
-        // metadata always resolves, and "does the snapshot cover this?"
-        // answered yes for everything. Unreachable today, but the direction it
-        // failed in was "delete".
-        let Ok(relative) = path.strip_prefix(workspace) else {
-            kept = true;
-            report.push(path.display().to_string());
-            continue;
-        };
-        if should_skip(relative) {
-            // Kept, but NOT pushed to `report`: SKIP_DIRS are never snapshotted,
-            // so they are kept on every restore — reporting them each time is
-            // noise. `restore`'s list is only the entries a user would be
-            // surprised to find unrestored (see its doc).
-            kept = true;
-            continue;
-        }
-        // `file_type()` (unlike `path.is_dir()`) does not follow symlinks: a
-        // link to a directory is removed as the link it is, never traversed
-        // into its (possibly workspace-external) referent.
-        let file_type = entry
-            .file_type()
-            .map_err(|error| checkpoint_error("stat workspace entry", error))?;
-        match classify(&file_type) {
-            Entry::Symlink => {
-                // Deletable when `restore` can put *something right* back at
-                // this path — which is true in two separate cases:
-                //
-                // * the platform records links, so the snapshot holds this one
-                //   and will recreate it; or
-                // * the snapshot holds an entry here anyway. The link post-dates
-                //   the snapshot, so it is not part of the state being restored,
-                //   and `copy_tree` is about to write the captured directory or
-                //   file over this path. Windows CAN delete a junction
-                //   (`remove_symlink` → `remove_dir`); what it cannot do is
-                //   *recreate* one, and recreating is not required here.
-                //
-                // Keeping a link that stands where the snapshot has content is
-                // what turned `restore` into a write outside the workspace:
-                // `create_dir_all`/`fs::copy` follow a reparse point, and a
-                // junction needs no privilege to create. Only a link the
-                // snapshot neither holds nor can recreate is kept.
-                if snapshot_can_capture_symlink() || snapshot_covers(snapshot, relative) {
-                    remove_symlink(&path, &file_type)
-                        .map_err(|error| checkpoint_error("clear workspace symlink", error))?;
-                } else {
-                    kept = true;
-                    report.push(relative.display().to_string());
-                }
-            }
-            Entry::Dir => {
-                // Recurse rather than `remove_dir_all`: the subtree may hold a
-                // skipped directory, and blowing it away is bug 1 above.
-                if clear_dir_contents(workspace, snapshot, &path, report)? {
-                    kept = true;
-                } else {
-                    fs::remove_dir(&path)
-                        .map_err(|error| checkpoint_error("clear workspace dir", error))?;
-                }
-            }
-            Entry::File => {
-                fs::remove_file(&path)
-                    .map_err(|error| checkpoint_error("clear workspace file", error))?;
-            }
-            // Exactly the link arm's rule, one file-type family over — which
-            // is the half that was missing. Nothing here was recorded, so this
-            // entry may only be removed when the snapshot holds something to
-            // put back at this very path; otherwise there is no way to restore
-            // it and it stays.
-            //
-            // Keeping it UNCONDITIONALLY was not the safe choice it looks
-            // like. A regular file captured by the snapshot, replaced in the
-            // workspace by a socket or FIFO before the restore, was then kept
-            // by `clear` and written *through* by `copy_tree`: onto a socket
-            // that fails every time (so the workspace ends up cleared, nothing
-            // restored, and the "re-run to finish it" advice is a lie), onto a
-            // FIFO with no reader it blocks forever and hangs the whole app,
-            // and onto one with a reader it injects the snapshot's bytes into
-            // a live IPC channel and reports success.
-            Entry::Uncapturable => {
-                if snapshot_covers(snapshot, relative) {
-                    fs::remove_file(&path)
-                        .map_err(|error| checkpoint_error("clear workspace special file", error))?;
-                } else {
-                    kept = true;
-                    report.push(relative.display().to_string());
-                }
-            }
-        }
+    enum Visit {
+        Directory(PathBuf, bool),
+        Finish(PathBuf),
     }
-    Ok(kept)
+    let mut pending = vec![Visit::Directory(PathBuf::new(), false)];
+    // One bit per active ancestor. A retained descendant rules out an unlink
+    // even on filesystems that check write permission before directory emptiness.
+    let mut retained = Vec::new();
+    while let Some(visit) = pending.pop() {
+        let (prefix, overlay) = match visit {
+            Visit::Directory(path, overlay) => (path, overlay),
+            Visit::Finish(path) => {
+                let kept = retained.pop().expect("directory visit has a finish");
+                let Some(parent_kept) = retained.last_mut() else {
+                    continue;
+                };
+                if kept {
+                    *parent_kept = true;
+                    continue;
+                }
+                let parent = crate::pinned_dir::open_relative(workspace, path.parent().unwrap())
+                    .map_err(|e| checkpoint_error("open workspace parent", e))?;
+                match parent.remove_dir(path.file_name().unwrap()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => *parent_kept = true,
+                    Err(e) => return Err(checkpoint_error("clear workspace dir", e)),
+                }
+                continue;
+            }
+        };
+        let dir = crate::pinned_dir::open_relative(workspace, &prefix)
+            .map_err(|e| checkpoint_error("open workspace directory", e))?;
+        pending.push(Visit::Finish(prefix.clone()));
+        let mut kept = false;
+        for entry in dir
+            .entries()
+            .map_err(|e| checkpoint_error("read workspace", e))?
+        {
+            let entry = entry.map_err(|e| checkpoint_error("read workspace entry", e))?;
+            let name = entry.file_name();
+            let relative = prefix.join(&name);
+            let overlay = overlay || should_skip(&relative);
+            if restore_reserved(&dir, &name)
+                .map_err(|e| checkpoint_error("identify workspace entry", e))?
+                || (overlay && !snapshot_covers(snapshot, &relative))
+            {
+                kept = true;
+                continue;
+            }
+            let kind = entry
+                .file_type()
+                .map_err(|e| checkpoint_error("stat workspace entry", e))?;
+            match classify(kind.is_symlink(), kind.is_dir(), kind.is_file()) {
+                Entry::Dir => pending.push(Visit::Directory(relative, overlay)),
+                Entry::File => dir
+                    .remove_file(&name)
+                    .map_err(|e| checkpoint_error("clear workspace file", e))?,
+                Entry::Symlink
+                    if snapshot_can_capture_symlink() || snapshot_covers(snapshot, &relative) =>
+                {
+                    dir.remove_file_or_symlink(&name)
+                        .map_err(|e| checkpoint_error("clear workspace symlink", e))?;
+                }
+                Entry::Uncapturable if snapshot_covers(snapshot, &relative) => {
+                    dir.remove_file(&name)
+                        .map_err(|e| checkpoint_error("clear workspace special file", e))?;
+                }
+                Entry::Symlink | Entry::Uncapturable => {
+                    kept = true;
+                    report.push(relative.display().to_string());
+                }
+            }
+        }
+        retained.push(kept);
+    }
+    Ok(())
 }
 
 /// Does the snapshot hold an entry at this workspace-relative path?
@@ -989,34 +939,13 @@ fn clear_dir_contents(
 /// The one question both "may `clear` delete this?" arms ask. `symlink_metadata`
 /// so that a link recorded IN the snapshot still counts as coverage — the
 /// question is whether `copy_tree` will write something here, not what.
-fn snapshot_covers(snapshot: &Path, relative: &Path) -> bool {
-    snapshot.join(relative).symlink_metadata().is_ok()
-}
-
-/// Delete a symlink as the LINK, on either platform.
-///
-/// Unix records every symlink as a file entry, so `remove_file` is the whole
-/// story. Windows records a symlink to a directory — and a junction, whose
-/// reparse tag sets the name-surrogate bit — as a DIRECTORY entry:
-/// `is_dir()` still reports false (it is `!is_symlink && is_directory`), so
-/// the old single `remove_file` branch reached `DeleteFileW`, which refuses a
-/// directory entry with access denied, and the whole `restore` aborted. A
-/// junction needs no privilege to create (`mklink /J`), so any Windows
-/// workspace holding one could not be restored at all.
-///
-/// `crate::test_symlinks::remove_symlink_dir_for_test` encodes the same rule
-/// for tests; this is the production half it was missing.
-fn remove_symlink(path: &Path, file_type: &fs::FileType) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        if file_type.is_symlink_dir() {
-            return fs::remove_dir(path);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = file_type;
-    fs::remove_file(path)
+fn snapshot_covers(snapshot: &Dir, relative: &Path) -> bool {
+    let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
+        return false;
+    };
+    crate::pinned_dir::open_relative(snapshot, parent)
+        .and_then(|dir| dir.symlink_metadata(name))
+        .is_ok()
 }
 
 fn checkpoint_error(action: &str, error: std::io::Error) -> ToolError {

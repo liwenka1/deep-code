@@ -9124,3 +9124,33 @@ async fn image_report_retention_stays_bounded_across_explicit_model_changes_and_
         omitted_before_resume
     );
 }
+
+#[tokio::test]
+async fn checkpoint_cleanup_during_an_open_session_fences_the_shutdown_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::with_new_session(
+        ScriptedClient::new(vec![ok_turn()]),
+        ToolRegistry::default(),
+        "system",
+        temp.path(),
+        &AgentConfig::builtin(),
+    )
+    .unwrap()
+    .with_checkpoints(temp.path(), &mut Vec::new());
+    drain(&mut runtime.submit_user("save a turn").await).await;
+    assert!(runtime.flush_session().await.is_none());
+    let id = runtime.session_id().await.unwrap();
+    let store = crate::JsonSessionStore::for_workspace(temp.path()).unwrap();
+    assert_eq!(store.load(&id).unwrap().checkpoints.len(), 1);
+    store.delete(&id).unwrap();
+    runtime.shutdown().await;
+    assert!(runtime.last_save_error().unwrap().contains("was deleted"));
+    assert!(store.load(&id).is_err());
+    assert!(
+        crate::CheckpointStore::new(temp.path())
+            .unwrap()
+            .list()
+            .unwrap()
+            .is_empty()
+    );
+}

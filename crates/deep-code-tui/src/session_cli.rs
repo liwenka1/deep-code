@@ -65,10 +65,11 @@ pub fn list() -> anyhow::Result<()> {
 
 pub fn delete(id: String) -> anyhow::Result<()> {
     let store = open_session_store();
-    store.delete(&SessionId::parse(&id)?)?;
+    let result = store.delete(&SessionId::parse(&id)?);
     for diagnostic in store.take_diagnostics() {
         eprintln!("{}", deep_code_agent::neutralize_display_text(&diagnostic));
     }
+    result?;
     println!("Deleted session {id}.");
     Ok(())
 }

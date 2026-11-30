@@ -554,6 +554,245 @@ fn json_store_delete_removes_file() {
 }
 
 #[test]
+fn checkpoint_cleanup_uses_the_same_filename_as_session_load() {
+    use crate::runtime::TurnId;
+    use crate::session_store::CheckpointRecord;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonSessionStore::for_workspace(dir.path()).unwrap();
+    let snapshots = CheckpointStore::new(store.workspace_path()).unwrap();
+    let source = dir.path().join("source.txt");
+    fs::write(&source, "saved").unwrap();
+    let (checkpoint, _) = snapshots.snapshot_created("after_turn").unwrap();
+    let mut original = SessionRecord::new(store.workspace.clone(), "system");
+    original.checkpoints.push(CheckpointRecord::new(
+        checkpoint.clone(),
+        TurnId::new(),
+        "after_turn",
+    ));
+    store.save(&mut original).unwrap();
+
+    let fork = SessionId::parse("fork").unwrap();
+    let canonical = store.path_for(&fork).unwrap();
+    let signed = fs::read(store.path_for(&original.id).unwrap()).unwrap();
+    let manifest = chunks::write(&store.directory, &signed).unwrap();
+    fs::write(canonical.with_extension("JSON"), manifest).unwrap();
+    let fork_loadable = canonical.is_file();
+    if fork_loadable {
+        assert_eq!(store.load(&fork).unwrap().checkpoints, original.checkpoints);
+    } else {
+        // On a case-sensitive volume the canonical file can be a different
+        // session. Only that file supplies references and appears in the list.
+        let mut independent = SessionRecord::new(store.workspace.clone(), "independent");
+        independent.id = fork.clone();
+        store.save(&mut independent).unwrap();
+    }
+
+    store.delete(&original.id).unwrap();
+    if fork_loadable {
+        assert_eq!(snapshots.list().unwrap(), vec![checkpoint.clone()]);
+        assert_eq!(store.load(&fork).unwrap().checkpoints, original.checkpoints);
+        fs::write(&source, "edited").unwrap();
+        snapshots.restore(&checkpoint).unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), "saved");
+    } else {
+        assert!(snapshots.list().unwrap().is_empty());
+        assert!(store.load(&fork).unwrap().checkpoints.is_empty());
+    }
+    assert_eq!(store.list().unwrap(), vec![store.load(&fork).unwrap()]);
+    store.delete(&fork).unwrap();
+    assert!(snapshots.list().unwrap().is_empty());
+    assert!(store.take_diagnostics().is_empty());
+}
+
+#[test]
+fn checkpoint_cleanup_follows_the_store_when_a_workspace_moves() {
+    use crate::runtime::TurnId;
+    use crate::session_store::CheckpointRecord;
+
+    let parent = tempfile::tempdir().unwrap();
+    let original = parent.path().join("original");
+    let moved = parent.path().join("moved");
+    fs::create_dir(&original).unwrap();
+    fs::write(original.join("source.txt"), "project").unwrap();
+    let store = JsonSessionStore::for_workspace(&original).unwrap();
+    let snapshots = CheckpointStore::new(&original).unwrap();
+    let (checkpoint, _) = snapshots.snapshot_created("after_turn").unwrap();
+    let mut record = SessionRecord::new(store.workspace.clone(), "system");
+    record.checkpoints.push(CheckpointRecord::new(
+        checkpoint.clone(),
+        TurnId::new(),
+        "after_turn",
+    ));
+    store.save(&mut record).unwrap();
+    drop(store);
+    fs::rename(&original, &moved).unwrap();
+    let decoy = original.join(".deep-code/checkpoints").join(&checkpoint.0);
+    fs::create_dir_all(&decoy).unwrap();
+    fs::write(decoy.join("unrelated"), "other project").unwrap();
+
+    let store = JsonSessionStore::for_workspace(&moved).unwrap();
+    assert_eq!(store.load(&record.id).unwrap().workspace, record.workspace);
+    store.delete(&record.id).unwrap();
+    assert!(
+        CheckpointStore::new(&moved)
+            .unwrap()
+            .list()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(moved.join("source.txt")).unwrap(),
+        "project"
+    );
+    assert_eq!(
+        fs::read_to_string(decoy.join("unrelated")).unwrap(),
+        "other project"
+    );
+    assert!(store.take_diagnostics().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_cleanup_retires_failed_snapshots_and_finishes_the_batch() {
+    use crate::checkpoint::CheckpointId;
+    use crate::runtime::TurnId;
+    use crate::session_store::CheckpointRecord;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonSessionStore::for_workspace(dir.path()).unwrap();
+    let snapshots = CheckpointStore::new(store.workspace_path()).unwrap();
+    let storage = store.workspace.join(".deep-code/checkpoints");
+    let mut record = SessionRecord::new(store.workspace.clone(), "system");
+    let blocked = CheckpointId("after_turn_1".into());
+    let removable = CheckpointId("after_turn_2".into());
+    for id in [&blocked, &removable] {
+        fs::create_dir(storage.join(&id.0)).unwrap();
+        fs::write(storage.join(&id.0).join("source.txt"), "old").unwrap();
+        record.checkpoints.push(CheckpointRecord::new(
+            id.clone(),
+            TurnId::new(),
+            "after_turn",
+        ));
+    }
+    store.save(&mut record).unwrap();
+    let live = dir.path().join("source.txt");
+    fs::write(&live, "live").unwrap();
+    let locked = storage.join(&blocked.0).join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("child"), "survives cleanup").unwrap();
+    let permissions = fs::metadata(&locked).unwrap().permissions();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(locked.join("probe"), "").is_ok() {
+        fs::set_permissions(&locked, permissions).unwrap();
+        return; // Privileged processes can remove the read-only directory's contents.
+    }
+
+    let deleted = store.delete(&record.id);
+    // Restore permissions before asserting, including on the failing old code.
+    let leftover = fs::read_dir(&storage)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("locked/child").is_file())
+        .unwrap();
+    fs::set_permissions(leftover.join("locked"), permissions).unwrap();
+    deleted.unwrap();
+    assert!(
+        !storage.join(&removable.0).exists(),
+        "later snapshot was skipped"
+    );
+    assert!(
+        !storage.join(&blocked.0).exists(),
+        "failed removal is still restorable"
+    );
+    assert!(snapshots.list().unwrap().is_empty());
+    let retired = CheckpointId(leftover.file_name().unwrap().to_str().unwrap().to_owned());
+    assert!(snapshots.restore(&blocked).is_err());
+    assert!(snapshots.restore(&retired).is_err());
+    assert_eq!(fs::read_to_string(live).unwrap(), "live");
+    assert!(
+        store
+            .take_diagnostics()
+            .iter()
+            .any(|line| line.contains(&blocked.0) && line.contains(&retired.0))
+    );
+}
+
+#[test]
+fn unreadable_session_prevents_checkpoint_reclamation() {
+    use crate::checkpoint::CheckpointStore;
+    use crate::runtime::TurnId;
+    use crate::session_store::CheckpointRecord;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonSessionStore::for_workspace(dir.path()).unwrap();
+    let snapshots = CheckpointStore::new(store.workspace_path()).unwrap();
+    let (checkpoint, _) = snapshots.snapshot_created("after_turn").unwrap();
+    let mut record = SessionRecord::new(store.workspace_path().to_path_buf(), "system");
+    record.checkpoints.push(CheckpointRecord::new(
+        checkpoint.clone(),
+        TurnId::new(),
+        "after_turn",
+    ));
+    store.save(&mut record).unwrap();
+    fs::write(store.root.join("other.json"), "{").unwrap();
+
+    store.delete(&record.id).unwrap();
+    assert!(matches!(
+        store.load(&record.id),
+        Err(SessionStoreError::NotFound { .. })
+    ));
+    assert_eq!(snapshots.list().unwrap(), vec![checkpoint]);
+    assert!(
+        store
+            .take_diagnostics()
+            .iter()
+            .any(|line| line.contains("checkpoint cleanup skipped"))
+    );
+}
+
+#[test]
+fn checkpoint_reclamation_refuses_a_symlinked_storage_directory() {
+    use crate::checkpoint::CheckpointStore;
+    use crate::runtime::TurnId;
+    use crate::session_store::CheckpointRecord;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonSessionStore::for_workspace(dir.path()).unwrap();
+    let snapshots = CheckpointStore::new(store.workspace_path()).unwrap();
+    let (checkpoint, _) = snapshots.snapshot_created("after_turn").unwrap();
+    let mut record = SessionRecord::new(store.workspace_path().to_path_buf(), "system");
+    record.checkpoints.push(CheckpointRecord::new(
+        checkpoint.clone(),
+        TurnId::new(),
+        "after_turn",
+    ));
+    store.save(&mut record).unwrap();
+
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join(&checkpoint.0);
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("data"), b"outside workspace").unwrap();
+    let storage = store.workspace_path().join(".deep-code/checkpoints");
+    let saved = storage.with_file_name("original-checkpoints");
+    fs::rename(&storage, &saved).unwrap();
+    if !crate::test_symlinks::symlink_dir_for_test(outside.path(), &storage) {
+        return;
+    }
+
+    store.delete(&record.id).unwrap();
+    assert!(saved.join(&checkpoint.0).is_dir());
+    assert_eq!(fs::read(target.join("data")).unwrap(), b"outside workspace");
+    assert!(
+        store
+            .take_diagnostics()
+            .iter()
+            .any(|line| line.contains("checkpoint cleanup skipped"))
+    );
+}
+
+#[test]
 fn json_store_export_is_pretty_json() {
     let dir = tempfile::tempdir().unwrap();
     let store = JsonSessionStore::for_workspace(dir.path()).unwrap();

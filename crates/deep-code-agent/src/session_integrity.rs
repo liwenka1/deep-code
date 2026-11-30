@@ -84,11 +84,9 @@ impl std::fmt::Display for KeyUnavailable {
     }
 }
 
-/// Loaded once per process. An `Err` means no key could be read or created, in
-/// which case nothing verifies and every recorded grant is dropped: losing a
-/// grant only ever narrows the boundary, so that is the safe direction to
-/// fail, and the caller says so out loud.
-static KEY: OnceLock<Result<[u8; KEY_BYTES], KeyUnavailable>> = OnceLock::new();
+/// Cache the first usable key. A failed read must remain retryable after the
+/// owner restores the original key, including in the same running process.
+static KEY: OnceLock<[u8; KEY_BYTES]> = OnceLock::new();
 
 // Per-test override. A test build starts with a fixed key so the suite never
 // touches `$HOME` — a run that silently skipped when the home directory was
@@ -105,10 +103,11 @@ fn key() -> Result<[u8; KEY_BYTES], KeyUnavailable> {
     if let Some(overridden) = KEY_OVERRIDE.with(std::cell::Cell::get) {
         return overridden;
     }
-    match KEY.get_or_init(load_or_create_key) {
-        Ok(bytes) => Ok(*bytes),
-        Err(reason) => Err(*reason),
+    if let Some(bytes) = KEY.get() {
+        return Ok(*bytes);
     }
+    let bytes = load_or_create_key()?;
+    Ok(*KEY.get_or_init(|| bytes))
 }
 
 fn load_or_create_key() -> Result<[u8; KEY_BYTES], KeyUnavailable> {
@@ -254,6 +253,60 @@ pub(crate) fn verify_record(record: &mut crate::session_store::SessionRecord) ->
     ring::hmac::verify(&key, &message, &tag).is_ok()
 }
 
+/// Bind the deletion decision to the exact on-disk index (including a chunk manifest).
+pub(crate) fn deletion_tag(id: &str, index: &[u8]) -> Result<String, KeyUnavailable> {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key()?);
+    let mut ctx = ring::hmac::Context::with_key(&key);
+    ctx.update(b"deep-code/deleted-index/v1\0");
+    ctx.update(id.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(index);
+    Ok(to_hex(ctx.sign().as_ref()))
+}
+
+// A cleanup receipt contains only checkpoint IDs. Bind it to its unique name
+// and a distinct purpose before it can authorize a retirement.
+fn checkpoint_receipt_message(name: &str, ids: &[crate::CheckpointId]) -> Vec<u8> {
+    serde_json::to_vec(&("deep-code/checkpoint-cleanup/v1", name, ids)).expect("strings serialize")
+}
+
+/// Prefix of the original canonical JSON MAC, before the IDs array. Large
+/// legacy receipts can be verified without building an untrusted string vector.
+pub(crate) fn checkpoint_receipt_hasher(name: &str) -> Result<ring::hmac::Context, KeyUnavailable> {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key()?);
+    let mut ctx = ring::hmac::Context::with_key(&key);
+    let empty = checkpoint_receipt_message(name, &[]);
+    ctx.update(
+        empty
+            .strip_suffix(b"[]]")
+            .expect("empty receipt ends in []]"),
+    );
+    Ok(ctx)
+}
+
+pub(crate) fn sign_checkpoint_receipt(
+    name: &str,
+    ids: &[crate::CheckpointId],
+) -> Result<String, KeyUnavailable> {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key()?);
+    Ok(to_hex(
+        ring::hmac::sign(&key, &checkpoint_receipt_message(name, ids)).as_ref(),
+    ))
+}
+
+pub(crate) fn verify_checkpoint_receipt(
+    name: &str,
+    ids: &[crate::CheckpointId],
+    tag: &str,
+) -> Result<bool, KeyUnavailable> {
+    let bytes = key()?;
+    let Some(tag) = from_hex(tag) else {
+        return Ok(false);
+    };
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes);
+    Ok(ring::hmac::verify(&key, &checkpoint_receipt_message(name, ids), &tag).is_ok())
+}
+
 fn storage_message(digest: &str, bytes: u64, chunks: &[String]) -> Vec<u8> {
     let mut message = b"deep-code/session/chunks/v1\0".to_vec();
     message.extend_from_slice(&bytes.to_le_bytes());
@@ -318,7 +371,7 @@ pub(crate) fn verify_roots(
     ring::hmac::verify(&key, &message(id, workspace, roots), &tag).is_ok()
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
@@ -370,6 +423,45 @@ mod tests {
             );
             assert_eq!(std::fs::read(&path).unwrap(), contents);
         }
+    }
+
+    #[test]
+    fn repairing_the_key_recovers_in_the_same_running_process() {
+        const CHILD: &str = "DEEP_CODE_TEST_REPAIRED_KEY_HOME";
+        if let Some(home) = std::env::var_os(CHILD) {
+            KEY_OVERRIDE.with(|slot| slot.set(None));
+            assert_eq!(key(), Err(KeyUnavailable::Unreadable));
+            let path = PathBuf::from(home)
+                .join(crate::paths::DEEP_CODE_DIR)
+                .join(KEY_FILE);
+            std::fs::write(&path, [9; KEY_BYTES]).unwrap();
+            assert_eq!(key(), Ok([9; KEY_BYTES]));
+            // A running process keeps the identity it successfully loaded.
+            std::fs::write(&path, [7; KEY_BYTES]).unwrap();
+            assert_eq!(key(), Ok([9; KEY_BYTES]));
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(crate::paths::DEEP_CODE_DIR);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(KEY_FILE), b"invalid").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_integrity::tests::repairing_the_key_recovers_in_the_same_running_process",
+                "--nocapture",
+            ])
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -559,6 +651,28 @@ mod tests {
                 KEY_OVERRIDE.with(|slot| slot.set(self.0));
             }
         }
+        // Create unrelated, correctly signed checkpoint work deferred by a
+        // restore. A later deletion without a key must leave its receipt usable.
+        let snapshots = crate::CheckpointStore::new(workspace.path()).unwrap();
+        let (id, _) = snapshots.snapshot_created("after_turn").unwrap();
+        let mut deferred = SessionRecord::new(workspace.path().to_owned(), "deferred");
+        deferred.checkpoints.push(crate::CheckpointRecord::new(
+            id,
+            crate::TurnId::new(),
+            "after_turn",
+        ));
+        store.save(&mut deferred).unwrap();
+        let collection = workspace.path().join(".deep-code/checkpoints");
+        let lock = std::fs::File::open(collection.join(".store.lock")).unwrap();
+        lock.lock_shared().unwrap();
+        store.delete(&deferred.id).unwrap();
+        let pending = path.parent().unwrap().join(".deleted/.pending-checkpoints");
+        let receipt = std::fs::read_dir(&pending)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().len() == 32)
+            .unwrap();
+        lock.unlock().unwrap();
         let _restore = RestoreKey(KEY_OVERRIDE.with(std::cell::Cell::get));
         KEY_OVERRIDE.with(|slot| slot.set(Some(Err(KeyUnavailable::Unreadable))));
         assert!(matches!(
@@ -572,6 +686,25 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("signing key"))
         );
-        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        store.delete(&record.id).unwrap();
+        assert!(!path.exists());
+        assert!(
+            store
+                .take_diagnostics()
+                .iter()
+                .any(|line| line.contains("signing key"))
+        );
+        assert!(matches!(
+            store.load(&record.id),
+            Err(SessionStoreError::NotFound { .. })
+        ));
+        assert!(receipt.is_file());
+        drop(_restore);
+        store
+            .save(&mut SessionRecord::new(workspace.path().to_owned(), "peer"))
+            .unwrap();
+        assert!(!receipt.exists());
+        assert!(snapshots.list().unwrap().is_empty());
     }
 }

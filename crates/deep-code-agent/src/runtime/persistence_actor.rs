@@ -172,10 +172,13 @@ async fn save_with_retry(
             // are worth retrying; serialization / invalid-id / schema errors are
             // permanent, so fail fast instead of burning the backoff budget on
             // every save.
-            Err(error) => match SAVE_RETRY_BACKOFF
-                .get(attempt)
-                .filter(|_| matches!(error, crate::session_store::SessionStoreError::Io { .. }))
-            {
+            Err(error) => match SAVE_RETRY_BACKOFF.get(attempt).filter(|_| {
+                matches!(
+                    error,
+                    crate::session_store::SessionStoreError::Io { .. }
+                        | crate::session_store::SessionStoreError::AllocationFailed { .. }
+                )
+            }) {
                 Some(&delay) => {
                     // Transient retry, invisible on purpose: only the final
                     // failure surfaces (via `SessionUpdated.save_error`).

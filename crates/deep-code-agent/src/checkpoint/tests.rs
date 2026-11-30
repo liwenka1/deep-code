@@ -496,12 +496,9 @@ fn copy_tree_refuses_to_write_through_anything_that_is_not_a_plain_entry() {
     // A directory symlink pointing out of the workspace.
     let linked = tempfile::tempdir().unwrap();
     crate::test_symlinks::symlink_dir_for_test(outside.path(), &linked.path().join("d"));
-    let refused = copy_tree(
-        source.path(),
-        linked.path(),
-        CopyMode::Restore,
-        None,
-        &CancellationToken::new(),
+    let refused = fork::copy_in_place(
+        &Dir::open_ambient_dir(source.path(), cap_std::ambient_authority()).unwrap(),
+        &Dir::open_ambient_dir(linked.path(), cap_std::ambient_authority()).unwrap(),
     );
     let message = refused.expect_err("wrote through a symlink").to_string();
     assert!(message.contains(REFUSAL), "wrong cause: {message}");
@@ -517,12 +514,9 @@ fn copy_tree_refuses_to_write_through_anything_that_is_not_a_plain_entry() {
     let listener =
         std::os::unix::net::UnixListener::bind(sock_dest.path().join("d/f.txt")).unwrap();
     drop(listener);
-    let refused = copy_tree(
-        source.path(),
-        sock_dest.path(),
-        CopyMode::Restore,
-        None,
-        &CancellationToken::new(),
+    let refused = fork::copy_in_place(
+        &Dir::open_ambient_dir(source.path(), cap_std::ambient_authority()).unwrap(),
+        &Dir::open_ambient_dir(sock_dest.path(), cap_std::ambient_authority()).unwrap(),
     );
     let message = refused.expect_err("wrote through a socket").to_string();
     assert!(message.contains(REFUSAL), "wrong cause: {message}");
@@ -671,7 +665,6 @@ fn snapshot_copy_bails_on_budget_and_on_cancel() {
     let status = copy_tree(
         root,
         &dest.path().join("budget"),
-        CopyMode::Snapshot,
         Some(3),
         &CancellationToken::new(),
     )
@@ -681,32 +674,17 @@ fn snapshot_copy_bails_on_budget_and_on_cancel() {
     // A pre-cancelled token aborts within one check interval (600 > 512).
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    let status = copy_tree(
-        root,
-        &dest.path().join("cancel"),
-        CopyMode::Snapshot,
-        None,
-        &cancelled,
-    )
-    .unwrap();
+    let status = copy_tree(root, &dest.path().join("cancel"), None, &cancelled).unwrap();
     assert_eq!(status, CopyStatus::Aborted, "cancelled copy must abort");
 
-    // Restore never bails: same tree, Restore mode, a cancelled token — it runs
-    // to completion, because a partial restore is worse than a slow one.
+    // In-place restore has no snapshot budget or cancellation cutoff.
     let restore_dest = tempfile::tempdir().unwrap();
-    let status = copy_tree(
-        root,
-        restore_dest.path(),
-        CopyMode::Restore,
-        Some(3),
-        &cancelled,
+    fork::copy_in_place(
+        &Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap(),
+        &Dir::open_ambient_dir(restore_dest.path(), cap_std::ambient_authority()).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        status,
-        CopyStatus::Done,
-        "restore ignores budget and cancel"
-    );
+    assert_eq!(fs::read_dir(restore_dest.path()).unwrap().count(), 600);
 }
 
 /// A newly-skipped directory (`.venv`) is neither snapshotted nor cleared, so
@@ -859,5 +837,358 @@ fn ambiguous_generated_names_are_skipped_only_at_the_workspace_root() {
         fs::read_to_string(root.join("build/artifact.o")).unwrap(),
         "obj-v2",
         "the top-level build/ (never snapshotted) is left untouched, not deleted"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_waiting_for_a_lock_copies_from_that_same_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(temp.path()).unwrap();
+    fs::write(temp.path().join("source"), "original snapshot").unwrap();
+    let (id, _) = store.snapshot_created("after_turn").unwrap();
+    fs::write(temp.path().join("source"), "live").unwrap();
+    let workspace = crate::pinned_dir::open_canonical(store.workspace()).unwrap();
+    let storage = store.open_storage().unwrap();
+    let lock = StoreLock::acquire(&storage, true, None).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn({
+        let store = store.clone();
+        let id = id.clone();
+        move || {
+            tx.send(()).unwrap();
+            store.restore_from_storage(&workspace, storage, &id)
+        }
+    });
+    rx.recv().unwrap();
+    fs::rename(
+        &store.storage_root,
+        store.storage_root.with_file_name("old-checkpoints"),
+    )
+    .unwrap();
+    let replacement = store.storage_root.join(&id.0);
+    fs::create_dir_all(&replacement).unwrap();
+    fs::write(replacement.join("source"), "replacement").unwrap();
+    drop(lock);
+    worker.join().unwrap().unwrap();
+    assert_eq!(
+        fs::read_to_string(temp.path().join("source")).unwrap(),
+        "original snapshot"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_reads_both_current_and_legacy_read_only_collections() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(temp.path()).unwrap();
+    let file = temp.path().join("source");
+    fs::write(&file, "captured").unwrap();
+    let (id, _) = store.snapshot_created("after_turn").unwrap();
+    let lock = store.storage_root.join(".store.lock");
+    assert!(lock.is_file());
+    let writable = fs::metadata(&store.storage_root).unwrap().permissions();
+    for legacy in [false, true] {
+        if legacy {
+            fs::remove_file(&lock).unwrap();
+        }
+        fs::write(&file, "live").unwrap();
+        fs::set_permissions(&store.storage_root, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = store.storage_root.join(".write-probe");
+        let can_create = fs::File::create_new(&probe).is_ok();
+        if can_create {
+            fs::remove_file(probe).unwrap();
+        }
+        let result = store.restore(&id);
+        fs::set_permissions(&store.storage_root, writable.clone()).unwrap();
+        result.unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "captured");
+        assert_eq!(lock.exists(), !legacy || can_create);
+    }
+}
+
+#[test]
+fn retention_retries_abandoned_retirements_even_below_the_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(temp.path())
+        .unwrap()
+        .with_max_snapshots(10);
+    let abandoned = store
+        .storage_root
+        .join(format!(".retired_{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir(&abandoned).unwrap();
+    fs::write(abandoned.join("remaining"), "data").unwrap();
+    let unrelated = store.storage_root.join(".retired_notes");
+    fs::create_dir(&unrelated).unwrap();
+    let (id, warnings) = store.snapshot_created("after_turn").unwrap();
+    assert!(warnings.is_empty());
+    assert!(!abandoned.exists());
+    assert!(unrelated.is_dir());
+    assert_eq!(store.list().unwrap(), vec![id]);
+}
+
+#[test]
+fn changing_session_directory_during_retirement_rolls_back_the_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(temp.path()).unwrap();
+    let (id, _) = store.snapshot_created("after_turn").unwrap();
+    let first_check = std::cell::Cell::new(true);
+    let result = RetiredCheckpoints::prepare(
+        store.open_storage().unwrap(),
+        [&id],
+        || {
+            if first_check.replace(false) {
+                Ok(())
+            } else {
+                Err(io::Error::other("replaced"))
+            }
+        },
+        |line| panic!("{line}"),
+    );
+    assert!(result.is_err());
+    assert_eq!(store.list().unwrap(), vec![id]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn restore_preserves_file_extended_attributes_from_pinned_storage() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(temp.path()).unwrap();
+    let file = temp.path().join("source");
+    fs::write(&file, "captured").unwrap();
+    let xattr = |args: &[&str]| {
+        let output = std::process::Command::new("/usr/bin/xattr")
+            .args(args)
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    xattr(&["-w", "org.deepcode.checkpoint-test", "captured"]);
+    let (id, _) = store.snapshot_created("after_turn").unwrap();
+    xattr(&["-d", "org.deepcode.checkpoint-test"]);
+    store.restore(&id).unwrap();
+    assert_eq!(
+        xattr(&["-p", "org.deepcode.checkpoint-test"]),
+        b"captured\n"
+    );
+}
+
+#[test]
+fn writable_legacy_checkpoint_creates_the_shared_pruning_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(temp.path()).unwrap();
+    let (id, _) = store.snapshot_created("before_turn").unwrap();
+    fs::remove_file(store.storage_root.join(".store.lock")).unwrap();
+    let opened = fork::OpenCheckpoint::open(store.open_storage().unwrap(), &id, None).unwrap();
+    assert!(
+        opened
+            .stable_source(&id, store.workspace())
+            .unwrap()
+            .is_none()
+    );
+    assert!(StoreLock::try_exclusive(&store.open_storage().unwrap()).is_err());
+    drop(opened);
+    StoreLock::try_exclusive(&store.open_storage().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_staging_is_private_before_restoring_a_readable_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(temp.path()).unwrap();
+    fs::write(
+        temp.path().join("public-inside-private-parent"),
+        b"private data",
+    )
+    .unwrap();
+    let (id, _) = store.snapshot_created("after_turn").unwrap();
+    fs::remove_file(store.storage_root.join(".store.lock")).unwrap();
+    let before = fs::metadata(&store.storage_root).unwrap().permissions();
+    fs::set_permissions(&store.storage_root, fs::Permissions::from_mode(0o555)).unwrap();
+    let locked = fork::OpenCheckpoint::open(store.open_storage().unwrap(), &id, None).unwrap();
+    let staged = locked.stable_source(&id, store.workspace());
+    fs::set_permissions(&store.storage_root, before).unwrap();
+    // Privileged test runners can create the shared lock even in a 0555 directory.
+    if let Some((dir, temp)) = staged.unwrap() {
+        assert_eq!(
+            temp.path().metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            dir.read("public-inside-private-parent").unwrap(),
+            b"private data"
+        );
+    } else {
+        assert!(store.storage_root.join(".store.lock").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn deeply_nested_restore_completes_with_a_small_descriptor_limit() {
+    const CHILD: &str = "DEEPCODE_DEEP_RESTORE_TEST_WORKSPACE";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let deep = (0..70).fold(root.clone(), |path, _| path.join("d"));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("original"), "saved").unwrap();
+        let store = CheckpointStore::new(&root).unwrap();
+        let (id, _) = store.snapshot_created("after_turn").unwrap();
+        fs::remove_file(deep.join("original")).unwrap();
+        // Clearing a FIFO requires checking that the deep snapshot path covers it.
+        let fifo =
+            std::ffi::CString::new(deep.join("original").as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: this is a NUL-terminated path inside the child's test workspace.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        fs::write(deep.join("extra"), "remove").unwrap();
+        store.restore(&id).unwrap();
+        assert_eq!(fs::read(deep.join("original")).unwrap(), b"saved");
+        assert!(!deep.join("extra").exists());
+        let sessions = crate::JsonSessionStore::for_workspace(&root).unwrap();
+        let mut record = crate::SessionRecord::new(root.clone(), "deep snapshot");
+        record.checkpoints.push(crate::CheckpointRecord::new(
+            id,
+            crate::TurnId::new(),
+            "after_turn",
+        ));
+        crate::SessionStore::save(&sessions, &mut record).unwrap();
+        crate::SessionStore::delete(&sessions, &record.id).unwrap();
+        assert!(sessions.take_diagnostics().is_empty());
+        assert!(store.list().unwrap().is_empty());
+        assert!(
+            !store
+                .open_storage()
+                .unwrap()
+                .entries()
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".retired_"))
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let child = std::process::Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$@\"", "restore-test"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "checkpoint::tests::deeply_nested_restore_completes_with_a_small_descriptor_limit",
+        ])
+        .env(CHILD, root.path())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_restore_replaces_nested_directories_and_preserves_ntfs_streams() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("src");
+    fs::create_dir(&sub).unwrap();
+    let data = sub.join("asset.txt");
+    let ads = sub.join("asset.txt:Zone.Identifier");
+    fs::write(&data, b"main stream").unwrap();
+    fs::write(&ads, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    let store = CheckpointStore::new(root.path()).unwrap();
+    let (id, _) = store.snapshot_created("after_turn").unwrap();
+    fs::write(&data, b"edited").unwrap();
+    fs::remove_file(&ads).unwrap();
+    fs::write(sub.join("extra"), b"extra").unwrap();
+    store.restore(&id).unwrap();
+    assert_eq!(fs::read(data).unwrap(), b"main stream");
+    assert_eq!(fs::read(ads).unwrap(), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    assert!(!sub.join("extra").exists());
+}
+
+#[test]
+fn in_place_restore_replays_captured_legacy_paths_and_keeps_uncaptured_neighbors() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(temp.path()).unwrap();
+    let id = CheckpointId("before_turn_1".into());
+    let snapshot = store.storage_root.join(&id.0);
+    for dir in ["build", "sub/.idea"] {
+        fs::create_dir_all(snapshot.join(dir)).unwrap();
+        fs::write(snapshot.join(dir).join("source.txt"), "original").unwrap();
+        fs::create_dir_all(temp.path().join(dir)).unwrap();
+        fs::write(temp.path().join(dir).join("source.txt"), "changed").unwrap();
+        fs::write(temp.path().join(dir).join("keep.txt"), "uncaptured").unwrap();
+    }
+    fs::create_dir_all(snapshot.join(".deep-code")).unwrap();
+    fs::write(snapshot.join(".deep-code/foreign"), "metadata").unwrap();
+    store.restore(&id).unwrap();
+    for dir in ["build", "sub/.idea"] {
+        assert_eq!(
+            fs::read(temp.path().join(dir).join("source.txt")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            fs::read(temp.path().join(dir).join("keep.txt")).unwrap(),
+            b"uncaptured"
+        );
+    }
+    assert!(!temp.path().join(".deep-code/foreign").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_keeps_read_only_ancestors_of_an_excluded_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(root.path()).unwrap();
+    let tracked = root.path().join("tracked");
+    fs::write(&tracked, "before").unwrap();
+    let vendor = root.path().join("vendor");
+    let private = vendor.join("sub/.git");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(private.join("HEAD"), "keep").unwrap();
+    let (checkpoint, _) = store.snapshot_created("before_turn").unwrap();
+    fs::write(&tracked, "after").unwrap();
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o555)).unwrap();
+    let restored = store.restore(&checkpoint);
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o755)).unwrap();
+    restored.unwrap();
+    assert_eq!(fs::read(tracked).unwrap(), b"before");
+    assert_eq!(fs::read(private.join("HEAD")).unwrap(), b"keep");
+}
+
+#[test]
+fn retired_sweep_rotates_past_a_full_page_that_survived_the_last_purge() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::new(root.path()).unwrap();
+    let storage = store.open_storage().unwrap();
+    let names: Vec<_> = (0..257).map(|i| format!(".retired_{i:032x}")).collect();
+    for name in &names {
+        storage.create_dir(name).unwrap();
+    }
+    let first =
+        RetiredCheckpoints::prepare(storage.try_clone().unwrap(), [], || Ok(()), |_| {}).unwrap();
+    drop(first); // The previous purge was interrupted; all selected names remain.
+    let second =
+        RetiredCheckpoints::prepare(storage.try_clone().unwrap(), [], || Ok(()), |_| {}).unwrap();
+    assert!(second.purge(|message| panic!("{message}")));
+    assert!(storage.symlink_metadata(&names[256]).is_err());
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| storage.symlink_metadata(n).is_ok())
+            .count(),
+        1
     );
 }

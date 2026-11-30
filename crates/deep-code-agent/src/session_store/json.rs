@@ -1,5 +1,6 @@
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
+use std::collections::BTreeSet;
 #[cfg(test)]
 use std::fs;
 use std::io::{Read, Write};
@@ -11,9 +12,12 @@ use super::{
     PreparedSession, SessionId, SessionRecord, SessionStore, SessionStoreError,
     sessions_dir_for_workspace, validate_session_id,
 };
+use crate::checkpoint::CheckpointStore;
 
 mod archive;
+pub(super) use archive::archive_id;
 mod chunks;
+mod cleanup;
 mod lock;
 pub(crate) use lock::StoreLock;
 
@@ -66,6 +70,9 @@ impl SessionWindow {
 pub struct JsonSessionStore {
     root: PathBuf,
     workspace: PathBuf,
+    /// Pin the state directory so cleanup opens checkpoints alongside the
+    /// session store even if the workspace path is replaced.
+    state: Arc<Dir>,
     directory: Arc<Dir>,
     /// A bounded sample of records `list()` refused to return, one per line.
     /// Collected instead of printed: library stderr cannot be shown by the
@@ -92,18 +99,22 @@ impl JsonSessionStore {
         Ok(Self {
             root: sessions_dir_for_workspace(workspace),
             workspace: workspace.to_path_buf(),
+            state: Arc::new(state),
             directory: Arc::new(directory),
             diagnostics: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    pub(super) fn index_directory(&self) -> &Dir {
+        &self.directory
     }
 
     pub(super) fn workspace_path(&self) -> &Path {
         &self.workspace
     }
 
-    /// Take the lines accumulated by earlier [`SessionStore::list`] calls:
-    /// sessions skipped because they could not be trusted or read. A final
-    /// line reports when further diagnostics were omitted. Empty is normal.
+    /// Drain warnings from session discovery and storage cleanup. A final
+    /// line reports when further diagnostics were omitted.
     #[must_use]
     pub fn take_diagnostics(&self) -> Vec<String> {
         std::mem::take(
@@ -124,6 +135,10 @@ impl JsonSessionStore {
         } else if diagnostics.len() == MAX_SESSION_DIAGNOSTICS {
             diagnostics.push("additional session diagnostics omitted".to_string());
         }
+    }
+
+    fn is_primary(&self) -> bool {
+        self.root.file_name().is_some_and(|name| name == "sessions")
     }
 
     fn reclaim_chunks(&self) {
@@ -175,9 +190,10 @@ impl JsonSessionStore {
             message: "session path has no filename".into(),
         })?;
         write_atomic_in(&self.directory, filename, contents).map_err(|error| {
-            SessionStoreError::Io {
-                message: format!("failed to save {}: {error}", path.display()),
-            }
+            store_io(std::io::Error::new(
+                error.kind(),
+                format!("failed to save {}: {error}", path.display()),
+            ))
         })
     }
 }
@@ -212,12 +228,96 @@ fn write_atomic_in(
 }
 
 fn store_io(error: std::io::Error) -> SessionStoreError {
+    if crate::pinned_dir::allocation_failed(&error) {
+        return SessionStoreError::AllocationFailed { source: error };
+    }
     SessionStoreError::Io {
         message: error.to_string(),
     }
 }
 
+/// Resolve directory entries through the same `<id>.json` name used by load.
+/// A mixed-case extension can be a filesystem alias or a separate file.
+pub(super) fn session_file_name(directory: &Dir, name: std::ffi::OsString) -> Option<PathBuf> {
+    let mut path = PathBuf::from(name);
+    let (id, extension) = path.to_str()?.rsplit_once('.')?;
+    if !extension.eq_ignore_ascii_case("json") || validate_session_id(id).is_err() {
+        return None;
+    }
+    if extension != "json" {
+        let canonical = path.with_extension("json");
+        match directory.symlink_metadata(&canonical) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Ok(canonical_meta)
+                if directory
+                    .symlink_metadata(&path)
+                    .is_ok_and(|entry| !crate::pinned_dir::same_file(&entry, &canonical_meta)) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        path = canonical;
+    }
+    Some(path)
+}
+
+/// Filesystems can fold non-ASCII names to valid ASCII session IDs. Mark the
+/// actual index in that case, including its chunks and transcript archives.
+fn reference_file_name(directory: &Dir, name: std::ffi::OsString) -> Option<PathBuf> {
+    if !name.is_ascii() {
+        let path = PathBuf::from(name);
+        let extension = path.extension()?;
+        if extension.is_ascii() && !extension.eq_ignore_ascii_case("json") {
+            return None;
+        }
+        // Keep case-folded aliases such as Keep and names with filesystem-
+        // ignorable characters. A stem like 说明 cannot name an ASCII session.
+        static IGNORABLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\p{Default_Ignorable_Code_Point}+").expect("Unicode property")
+        });
+        let stem = path.file_stem()?.to_str()?;
+        let folded = IGNORABLE
+            .replace_all(stem, "")
+            .to_lowercase()
+            .to_uppercase();
+        if validate_session_id(&folded).is_err() {
+            return None;
+        }
+        if directory
+            .symlink_metadata(&path)
+            .is_ok_and(|meta| !meta.is_file())
+        {
+            return None;
+        }
+        if extension.is_ascii() {
+            return Some(path);
+        }
+        // Ask the volume whether its spelling of the extension aliases .json.
+        match directory.symlink_metadata(path.with_extension("json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Ok(canonical)
+                if directory
+                    .symlink_metadata(&path)
+                    .is_ok_and(|actual| !crate::pinned_dir::same_file(&actual, &canonical)) =>
+            {
+                return None;
+            }
+            _ => return Some(path),
+        }
+    }
+    session_file_name(directory, name)
+}
+
 fn read_index(directory: &Dir, filename: &std::ffi::OsStr) -> std::io::Result<(String, bool)> {
+    read_index_bounded(directory, filename, MAX_SESSION_FILE_BYTES)
+}
+
+fn read_index_bounded(
+    directory: &Dir,
+    filename: &std::ffi::OsStr,
+    limit: u64,
+) -> std::io::Result<(String, bool)> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -226,13 +326,17 @@ fn read_index(directory: &Dir, filename: &std::ffi::OsStr) -> std::io::Result<(S
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = directory.open_with(filename, &options)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(std::io::Error::other("session entry is not a regular file"));
     }
+    if metadata.len() > limit {
+        return Ok((String::new(), true));
+    }
     let mut contents = String::new();
-    file.take(MAX_SESSION_FILE_BYTES.saturating_add(1))
+    file.take(limit.saturating_add(1))
         .read_to_string(&mut contents)?;
-    let too_large = contents.len() as u64 > MAX_SESSION_FILE_BYTES;
+    let too_large = contents.len() as u64 > limit;
     Ok((contents, too_large))
 }
 
@@ -274,6 +378,16 @@ impl JsonSessionStore {
                 }
             }
         })?;
+        self.decode_index(path, raw, too_large, cancel)
+    }
+
+    fn decode_index(
+        &self,
+        path: &Path,
+        raw: String,
+        too_large: bool,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<(SessionRecord, usize), SessionStoreError> {
         if too_large {
             return Err(SessionStoreError::TooLarge {
                 path: path.display().to_string(),
@@ -368,14 +482,21 @@ impl JsonSessionStore {
             let entry = entry.map_err(|error| SessionStoreError::Io {
                 message: format!("failed to read session directory entry: {error}"),
             })?;
-            let path = self.root.join(entry.file_name());
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+            let Some(name) = session_file_name(&self.directory, entry.file_name()) else {
                 continue;
             };
-            if validate_session_id(stem).is_err() {
+            let stem = name
+                .file_stem()
+                .and_then(|id| id.to_str())
+                .expect("validated session filename");
+            // A second spelling can resolve to an ID already selected for
+            // either window, even if that session changed between entries.
+            if resumable
+                .records
+                .iter()
+                .chain(&empty.records)
+                .any(|(record, _)| record.id.as_str() == stem)
+            {
                 continue;
             }
             let record = self.load_sized(&SessionId(stem.to_string()), Some(cancel));
@@ -392,7 +513,7 @@ impl JsonSessionStore {
                 Err(error) => {
                     self.diagnose(format!(
                         "skipping unreadable session {}: {error}",
-                        path.display()
+                        self.root.join(name).display()
                     ));
                 }
             }
@@ -425,6 +546,175 @@ fn check_scan_cancelled(
 
 impl SessionStore for JsonSessionStore {
     fn save_prepared(&self, session: &PreparedSession) -> Result<(), SessionStoreError> {
+        self.with_space_recovery(None, || self.save_once(session))
+    }
+
+    fn load(&self, id: &SessionId) -> Result<SessionRecord, SessionStoreError> {
+        self.load_sized(id, None).map(|(record, _)| record)
+    }
+
+    fn list(&self) -> Result<Vec<SessionRecord>, SessionStoreError> {
+        self.list_cancellable(&tokio_util::sync::CancellationToken::new())
+    }
+
+    fn delete(&self, id: &SessionId) -> Result<(), SessionStoreError> {
+        self.with_space_recovery(Some(id), || {
+            loop {
+                let cleanup = self.delete_and_retire(id)?;
+                if self.finish_checkpoint_cleanup(cleanup).as_ref() != Some(id) {
+                    break;
+                }
+            }
+            self.confirm_deletion(id)
+        })
+    }
+}
+
+impl JsonSessionStore {
+    fn with_space_recovery(
+        &self,
+        deleting: Option<&SessionId>,
+        mut operation: impl FnMut() -> Result<(), SessionStoreError>,
+    ) -> Result<(), SessionStoreError> {
+        let Err(error) = operation() else {
+            return Ok(());
+        };
+        let exhausted = matches!(error, SessionStoreError::AllocationFailed { .. });
+        let incomplete =
+            deleting.is_some() && matches!(error, SessionStoreError::DeletionIncomplete { .. });
+        if !self.is_primary() || (!exhausted && !incomplete) {
+            return Err(error);
+        }
+        #[cfg(target_os = "linux")]
+        let released = deleting.is_some() && self.release_deletion_space();
+        #[cfg(not(target_os = "linux"))]
+        let released = false;
+        if !exhausted && !released {
+            return Err(error);
+        }
+        self.purge_after_allocation_failure();
+        // Recheck the index and fences after releasing the locks.
+        match (operation(), deleting) {
+            (Err(SessionStoreError::AllocationFailed { source }), Some(id)) => {
+                Err(SessionStoreError::DeletionIncomplete {
+                    id: id.as_str().to_owned(),
+                    detail: format!(
+                        "could not persist the deletion: {source}. Free space or quota in this workspace and retry"
+                    ),
+                })
+            }
+            (result, _) => result,
+        }
+    }
+
+    fn save_once(&self, session: &PreparedSession) -> Result<(), SessionStoreError> {
+        let guard = StoreLock::acquire(&self.directory, true, None)?;
+        let id = session.id();
+        if self.fenced_id(id)? {
+            if let Some(head) = &session.archive_head {
+                self.queue_rejected_archive(head)?;
+            }
+            self.queue_rejected_checkpoints(&session.checkpoint_ids)?;
+            let cleanup = self.checkpoint_cleanup(
+                session
+                    .archive_head
+                    .as_ref()
+                    .map(cleanup::RequestedWork::FencedArchive),
+                &guard,
+            );
+            drop(guard);
+            self.finish_checkpoint_cleanup(cleanup);
+            return Err(SessionStoreError::Deleted {
+                id: id.as_str().to_owned(),
+            });
+        }
+        let cleanup = self.publish_prepared(session, &guard)?;
+        drop(guard);
+        self.finish_checkpoint_cleanup(cleanup);
+        Ok(())
+    }
+
+    fn fenced_id(&self, id: &SessionId) -> Result<bool, SessionStoreError> {
+        let path = self.path_for(id)?;
+        if !self.is_primary() {
+            return Ok(false);
+        }
+        match self
+            .directory
+            .symlink_metadata(path.file_name().expect("validated filename"))
+        {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.was_deleted(id),
+            Err(e) => Err(store_io(e)),
+        }
+    }
+
+    pub(super) fn publish_export(
+        &self,
+        record: &mut SessionRecord,
+        cancel: &tokio_util::sync::CancellationToken,
+        mut publish_archives: impl FnMut(&StoreLock) -> Result<(), SessionStoreError>,
+    ) -> Result<(), SessionStoreError> {
+        let original = record.id.clone();
+        self.with_space_recovery(None, || {
+            let guard = StoreLock::acquire(&self.directory, true, Some(cancel))?;
+            record.id = self.export_identity(&original, cancel)?;
+            record.export_origin = (record.id != original).then(|| original.clone());
+            let prepared = super::prepare_record(record)?;
+            publish_archives(&guard)?;
+            check_scan_cancelled(cancel)?;
+            let cleanup = self.publish_prepared(&prepared, &guard)?;
+            drop(guard);
+            self.finish_checkpoint_cleanup(cleanup);
+            Ok(())
+        })
+    }
+
+    // A deleted generation is permanent. Derive its stable successor, and
+    // update an occupied successor only if its signed record names this source.
+    // Publication of the record also publishes the mapping, even across crashes.
+    fn export_identity(
+        &self,
+        original: &SessionId,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<SessionId, SessionStoreError> {
+        if !self.fenced_id(original)? {
+            return Ok(original.clone());
+        }
+        let mut id = original.clone();
+        loop {
+            check_scan_cancelled(cancel)?;
+            let digest = crate::session_integrity::deletion_tag(
+                "session/export-successor",
+                id.as_str().to_ascii_lowercase().as_bytes(),
+            )
+            .map_err(|e| SessionStoreError::KeyUnavailable {
+                detail: e.to_string(),
+            })?;
+            id = SessionId::parse(format!("export_{}", &digest[..32]))?;
+            match self.read_while_locked(&self.path_for(&id)?, Some(cancel)) {
+                Ok((existing, _)) => {
+                    if existing.id == id
+                        && let Some(origin) = &existing.export_origin
+                        && self.same_deleted_id(origin, original)?
+                    {
+                        return Ok(id);
+                    }
+                }
+                Err(SessionStoreError::NotFound { .. }) if !self.was_deleted(&id)? => {
+                    return Ok(id);
+                }
+                Err(SessionStoreError::NotFound { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn publish_prepared(
+        &self,
+        session: &PreparedSession,
+        guard: &StoreLock,
+    ) -> Result<Option<cleanup::CheckpointCleanup>, SessionStoreError> {
         let id = session.id();
         let json = session.json();
         validate_session_id(id.as_str())?;
@@ -443,7 +733,6 @@ impl SessionStore for JsonSessionStore {
                 limit: MAX_SESSION_ENTRIES,
             });
         }
-        let _guard = StoreLock::acquire(&self.directory, true, None)?;
         self.reclaim_chunks();
         if json.len() as u64 > MAX_SESSION_FILE_BYTES {
             let manifest = chunks::write(&self.directory, json.as_bytes())?;
@@ -451,56 +740,62 @@ impl SessionStore for JsonSessionStore {
         } else {
             self.write_atomic(&path, json.as_bytes())?;
         }
-        // Cleanup failure does not undo an already durable snapshot.
+        // Reserve the deletion marker after the first publication so a full
+        // volume can retire the index using only renames and unlinks.
+        if self.is_primary()
+            && !session.checkpoint_ids.is_empty()
+            && let Ok(storage) = self.state.open_dir_nofollow("checkpoints")
+        {
+            // Older writable collections may not yet have either lock inode.
+            // Read-only snapshots can still be saved as session references.
+            let _ = StoreLock::reserve_checkpoint_cleanup(&storage);
+        }
+        if self.is_primary()
+            && let Err(error) = self.reserve_fence(id)
+        {
+            self.diagnose(format!(
+                "could not reserve session deletion marker: {error}"
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if self.is_primary() {
+            cleanup::reserve_deletion_space(&self.directory);
+        }
+        let cleanup = self.checkpoint_cleanup(None, guard);
         self.reclaim_chunks();
-        Ok(())
+        Ok(cleanup)
     }
 
-    fn load(&self, id: &SessionId) -> Result<SessionRecord, SessionStoreError> {
-        self.load_sized(id, None).map(|(record, _)| record)
-    }
-
-    fn list(&self) -> Result<Vec<SessionRecord>, SessionStoreError> {
-        self.list_cancellable(&tokio_util::sync::CancellationToken::new())
-    }
-
-    fn delete(&self, id: &SessionId) -> Result<(), SessionStoreError> {
+    fn delete_and_retire(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<cleanup::CheckpointCleanup>, SessionStoreError> {
         let path = self.path_for(id)?;
         let _guard = StoreLock::acquire(&self.directory, true, None)?;
-        if !self
-            .directory
-            .symlink_metadata(path.file_name().expect("validated filename"))
-            .is_ok_and(|metadata| metadata.is_file())
-        {
-            return Err(SessionStoreError::NotFound {
-                id: id.as_str().to_string(),
-            });
+        let filename = path.file_name().expect("validated filename");
+        match self.directory.symlink_metadata(filename) {
+            Ok(meta) if meta.is_file() => {
+                self.start_deletion(id, filename)?;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && self.was_deleted(id)? =>
+            {
+                self.recover_old_fence(id)?;
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(store_io(error));
+            }
+            _ => {
+                return Err(SessionStoreError::NotFound {
+                    id: id.as_str().to_owned(),
+                });
+            }
         }
-        let removed = self
-            .read_while_locked(&path, None)
-            .ok()
-            .map(|(record, _)| record);
-        self.directory
-            .remove_file(path.file_name().expect("validated filename"))
-            .map_err(|error| SessionStoreError::Io {
-                message: format!("failed to delete {}: {error}", path.display()),
-            })?;
-        #[cfg(unix)]
-        self.directory
-            .open(".")
-            .and_then(|file| file.sync_all())
-            .map_err(store_io)?;
-        if let Some(record) = removed
-            && let Err(error) = self.reclaim_deleted_archive(&record)
-        {
-            self.diagnose(format!("transcript archive cleanup skipped: {error}"));
-        }
-        self.reclaim_chunks();
-        Ok(())
+        self.sync_indexes()?;
+        let cleanup = self.checkpoint_cleanup(Some(cleanup::RequestedWork::Delete(id)), &_guard);
+        Ok(cleanup)
     }
-}
 
-impl JsonSessionStore {
     fn load_sized(
         &self,
         id: &SessionId,

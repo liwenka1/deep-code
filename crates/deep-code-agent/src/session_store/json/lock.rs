@@ -8,11 +8,12 @@ const LOCK_FILE: &str = ".store.lock";
 pub(crate) struct StoreLock(std::fs::File);
 
 impl StoreLock {
-    pub(crate) fn acquire(
+    fn open(
         directory: &Dir,
+        name: &str,
         exclusive: bool,
-        cancel: Option<&tokio_util::sync::CancellationToken>,
-    ) -> Result<Self, SessionStoreError> {
+        create_missing: bool,
+    ) -> std::io::Result<std::fs::File> {
         let mut options = OpenOptions::new();
         options
             .read(true)
@@ -23,26 +24,134 @@ impl StoreLock {
             use cap_std::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NONBLOCK);
         }
-        let file = match directory.open_with(LOCK_FILE, &options) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let file = match directory.open_with(name, &options) {
+            Err(error) if create_missing && error.kind() == std::io::ErrorKind::NotFound => {
                 let mut create = options.clone();
                 create.write(true).create_new(true);
-                match directory.open_with(LOCK_FILE, &create) {
+                match directory.open_with(name, &create) {
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        directory.open_with(LOCK_FILE, &options)
+                        directory.open_with(name, &options)
                     }
                     result => result,
                 }
             }
             result => result,
+        }?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("session lock is not a regular file"));
         }
-        .map_err(store_io)?;
-        if !file.metadata().map_err(store_io)?.is_file() {
+        Ok(file.into_std())
+    }
+
+    pub(crate) fn reserve_checkpoint_cleanup(storage: &Dir) -> std::io::Result<()> {
+        Self::open(storage, LOCK_FILE, false, true)?;
+        Self::provision_purge(storage)
+    }
+
+    pub(crate) fn provision_purge(directory: &Dir) -> std::io::Result<()> {
+        Self::open(directory, ".purge.lock", false, true).map(drop)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_exclusive(directory: &Dir) -> Result<Self, SessionStoreError> {
+        Self::try_named_exclusive(directory, LOCK_FILE)
+            .map_err(store_io)?
+            .ok_or_else(|| store_io(std::io::Error::other("checkpoint storage is busy")))
+    }
+
+    pub(crate) fn try_named_exclusive(
+        directory: &Dir,
+        name: &str,
+    ) -> std::io::Result<Option<Self>> {
+        let file = Self::open(directory, name, true, true)?;
+        Self::try_single_link(file)
+    }
+
+    fn try_single_link(file: std::fs::File) -> std::io::Result<Option<Self>> {
+        use cap_fs_ext::MetadataExt;
+        if cap_std::fs::Metadata::from_file(&file)?.nlink() != 1 {
+            return Err(std::io::Error::other(
+                "cleanup lock file has multiple hard links",
+            ));
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    pub(crate) fn checkpoint_for_cleanup(directory: &Dir) -> std::io::Result<Self> {
+        Self::try_named_exclusive(directory, LOCK_FILE)?
+            .ok_or_else(|| std::io::Error::other("checkpoint storage is busy"))
+    }
+
+    pub(crate) fn file(&self) -> &std::fs::File {
+        &self.0
+    }
+
+    /// Legacy collections may have no lock file and may now be read-only.
+    pub(crate) fn shared_checkpoint(
+        directory: &Dir,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<Self>, SessionStoreError> {
+        match Self::open(directory, LOCK_FILE, false, true) {
+            Ok(file) => Self::lock(file, false, cancel).map(Some),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) || crate::pinned_dir::allocation_failed(&error) =>
+            {
+                // Only a genuinely absent lock on non-writable storage permits
+                // lockless staging. An unreadable existing lock still protects writers.
+                match Self::open(directory, LOCK_FILE, false, false) {
+                    Ok(file) => Self::lock(file, false, cancel).map(Some),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(store_io(error)),
+                }
+            }
+            Err(error) => Err(store_io(error)),
+        }
+    }
+
+    pub(crate) fn acquire(
+        directory: &Dir,
+        exclusive: bool,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Self, SessionStoreError> {
+        Self::lock(
+            Self::open(directory, LOCK_FILE, exclusive, true).map_err(store_io)?,
+            exclusive,
+            cancel,
+        )
+    }
+
+    /// Check the opened inode before a nested acquisition. Checking a pathname
+    /// and then reopening it could block on our own primary lock after a rename.
+    pub(super) fn acquire_after(
+        held: &Self,
+        directory: &Dir,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Self, SessionStoreError> {
+        let file = Self::open(directory, LOCK_FILE, true, true).map_err(store_io)?;
+        let meta = cap_std::fs::Metadata::from_file;
+        if crate::pinned_dir::same_file(
+            &meta(held.file()).map_err(store_io)?,
+            &meta(&file).map_err(store_io)?,
+        ) {
             return Err(store_io(std::io::Error::other(
-                "session lock is not a regular file",
+                "sessions and archives share a lock file",
             )));
         }
-        let file = file.into_std();
+        Self::lock(file, true, cancel)
+    }
+
+    fn lock(
+        file: std::fs::File,
+        exclusive: bool,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Self, SessionStoreError> {
         if let Some(cancel) = cancel {
             loop {
                 check_scan_cancelled(cancel)?;

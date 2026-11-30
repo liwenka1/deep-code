@@ -15,6 +15,74 @@ fn save_point(
     id
 }
 
+#[test]
+fn deleting_sessions_reclaims_checkpoints_after_the_last_reference() {
+    let parent = tempfile::tempdir().unwrap();
+    let workspace = parent.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = JsonSessionStore::for_workspace(&workspace).unwrap();
+    let workspace = store.workspace_path();
+    let snapshots = CheckpointStore::new(workspace).unwrap();
+    let content = b"snapshot contents";
+    std::fs::write(workspace.join("source.txt"), content).unwrap();
+
+    let mut original = SessionRecord::new(workspace.to_path_buf(), "system");
+    let turn = TurnId::new();
+    original.turns.push(TurnRecord::new(turn.clone()));
+    original.entries.push(Arc::new(
+        SessionEntry::user("question").with_turn_id(turn.clone()),
+    ));
+    original.entries.push(Arc::new(
+        SessionEntry::assistant("answer", None, Vec::new()).with_turn_id(turn.clone()),
+    ));
+    let shared = save_point(&mut original, &turn, "after_turn", 1);
+    std::fs::write(
+        workspace
+            .join(".deep-code/checkpoints")
+            .join(&shared.0)
+            .join("source.txt"),
+        content,
+    )
+    .unwrap();
+    let (private, _) = snapshots.snapshot_created("after_turn").unwrap();
+    original.checkpoints.push(CheckpointRecord::new(
+        private.clone(),
+        turn.clone(),
+        "after_turn",
+    ));
+    original.checkpoints.push(CheckpointRecord::new(
+        CheckpointId("before_turn_0".into()),
+        turn,
+        "before_turn",
+    ));
+    store.save(&mut original).unwrap();
+
+    let mut other = SessionRecord::new(workspace.to_path_buf(), "system");
+    other.entries.clone_from(&original.entries);
+    other.turns.clone_from(&original.turns);
+    other.checkpoints.push(original.checkpoints[0].clone());
+    store.save(&mut other).unwrap();
+    // A live turn can create its snapshot before saving any reference to it.
+    let (pending, _) = snapshots.snapshot_created("after_turn").unwrap();
+
+    store.delete(&original.id).unwrap();
+    let saved = snapshots.list().unwrap();
+    assert!(!saved.contains(&private));
+    assert!(saved.contains(&shared));
+    assert!(saved.contains(&pending));
+
+    let restored = store
+        .prepare_restore(&other.id, "1", &CancellationToken::new())
+        .unwrap();
+    store.delete(&other.id).unwrap();
+    assert_eq!(snapshots.list().unwrap(), vec![pending]);
+    assert_eq!(
+        std::fs::read(restored.record().workspace.join("source.txt")).unwrap(),
+        content,
+    );
+    assert!(store.take_diagnostics().is_empty());
+}
+
 fn fold(store: &JsonSessionStore, record: &mut SessionRecord) {
     let plan = crate::compaction::plan_compaction(&record.entries, None).unwrap();
     let mut result = crate::compaction::apply_compaction(&record.entries, &plan, "handover".into());

@@ -45,6 +45,7 @@ libc = "0.2"
 # filtering). Linux-only so macOS/Windows builds never pull these.
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
+rustix = { version = "1", features = ["fs"] }
 seccompiler = "0.5"
 
 # Windows sandbox backend (Job Object: process-tree kill + resource limits).
@@ -52,6 +53,7 @@ seccompiler = "0.5"
 # Win32_Security (SECURITY_ATTRIBUTES); the EXTENDED_LIMIT struct needs
 # Win32_System_Threading (+ Win32_System_IO for its IO_COUNTERS field).
 [target.'cfg(target_os = "windows")'.dependencies]
+winx = "0.36.4"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",

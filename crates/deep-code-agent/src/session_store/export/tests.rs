@@ -525,3 +525,182 @@ fn in_flight_sources_are_bounded_and_successful_siblings_release_their_budget() 
         super::super::MAX_SESSION_BODY_BYTES - 4
     );
 }
+
+#[test]
+fn reexport_after_destination_deletion_gets_a_new_identity_and_fences_old_writers() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let store = JsonSessionStore::for_workspace(source.path()).unwrap();
+    let mut record = SessionRecord::new(store.workspace_path().to_owned(), "original");
+    store.save(&mut record).unwrap();
+    let mut stale = store.export_bundle(&record.id, destination.path()).unwrap();
+    let target = JsonSessionStore::for_workspace(destination.path()).unwrap();
+    assert_eq!(stale.id, record.id);
+    target.delete(&stale.id).unwrap();
+    let current = store.export_bundle(&record.id, destination.path()).unwrap();
+    assert_ne!(current.id, stale.id);
+    assert_eq!(target.load(&current.id).unwrap(), current);
+    assert!(matches!(
+        target.save(&mut stale),
+        Err(SessionStoreError::Deleted { .. })
+    ));
+    record
+        .entries
+        .push(Arc::new(SessionEntry::user("updated content")));
+    store.save(&mut record).unwrap();
+    assert_eq!(store.export_all_bundles(destination.path()).unwrap(), 1);
+    let reopened = JsonSessionStore::for_workspace(destination.path()).unwrap();
+    let updated = reopened.load(&current.id).unwrap();
+    assert_eq!(updated.entries, record.entries);
+    assert_eq!(reopened.list().unwrap().len(), 1);
+    reopened.delete(&current.id).unwrap();
+    let next = store.export_bundle(&record.id, destination.path()).unwrap();
+    assert_ne!(next.id, current.id);
+    assert_ne!(next.id, stale.id);
+    assert_eq!(
+        store
+            .export_bundle(&record.id, destination.path())
+            .unwrap()
+            .id,
+        next.id
+    );
+    assert_eq!(reopened.list().unwrap().len(), 1);
+}
+
+#[test]
+fn bulk_export_accepts_the_session_named_json_and_skips_its_permanent_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let store = JsonSessionStore::for_workspace(root.path()).unwrap();
+    let mut record = SessionRecord::new(store.workspace_path().to_owned(), "a session");
+    record.id = SessionId::parse("json").unwrap();
+    store.save(&mut record).unwrap();
+    assert_eq!(store.export_all_bundles(output.path()).unwrap(), 1);
+    store.delete(&record.id).unwrap();
+    assert_eq!(store.export_all_bundles(output.path()).unwrap(), 0);
+}
+
+#[test]
+fn reexport_of_a_compacted_session_survives_deferred_destination_cleanup() {
+    let source = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let store = JsonSessionStore::for_workspace(source.path()).unwrap();
+    let mut record = SessionRecord::new(store.workspace_path().to_owned(), "source");
+    let mut entries = vec![Arc::new(SessionEntry::user("oldest original"))];
+    for _ in 0..2 {
+        let mut summary = SessionEntry::compaction("summary", entries.len());
+        store.save_compaction_archive(&summary.id, entries).unwrap();
+        if let EntryKind::Compaction { has_archive, .. } = &mut summary.kind {
+            *has_archive = true;
+        }
+        entries = vec![
+            Arc::new(summary),
+            Arc::new(SessionEntry::user("recent original")),
+        ];
+    }
+    record.entries.extend(entries);
+    store.save(&mut record).unwrap();
+    let mut stale = store.export_bundle(&record.id, output.path()).unwrap();
+    let target = JsonSessionStore::for_workspace(output.path()).unwrap();
+    let broken = output.path().join(".deep-code/sessions/broken.json");
+    std::fs::write(&broken, "{").unwrap();
+    assert!(matches!(
+        target.delete(&stale.id),
+        Err(SessionStoreError::DeletionIncomplete { .. })
+    ));
+    assert!(!target.take_diagnostics().is_empty());
+    std::fs::remove_file(broken).unwrap();
+    let current = store.export_bundle(&record.id, output.path()).unwrap();
+    assert_ne!(current.id, stale.id);
+    assert!(matches!(
+        target.save(&mut stale),
+        Err(SessionStoreError::Deleted { .. })
+    ));
+    let restored = target
+        .transcript_entries(
+            &target.load(&current.id).unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(restored.iter().any(
+        |e| matches!(&e.kind, EntryKind::User { content } if content.text() == "oldest original")
+    ));
+}
+
+#[test]
+fn compacted_export_rejects_a_shared_primary_and_archive_lock_before_writing() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let store = JsonSessionStore::for_workspace(source.path()).unwrap();
+    let mut record = SessionRecord::new(store.workspace_path().to_owned(), "source");
+    let mut fold = SessionEntry::compaction("compacted", 1);
+    store
+        .save_compaction_archive(&fold.id, vec![Arc::new(SessionEntry::user("original"))])
+        .unwrap();
+    if let EntryKind::Compaction { has_archive, .. } = &mut fold.kind {
+        *has_archive = true;
+    }
+    let name = format!("{}.json", fold.id);
+    record.entries.push(Arc::new(fold));
+    store.save(&mut record).unwrap();
+    let target = JsonSessionStore::for_workspace(destination.path()).unwrap();
+    let mut peer = SessionRecord::new(target.workspace_path().to_owned(), "peer");
+    target.save(&mut peer).unwrap();
+    let root = destination.path().join(".deep-code/sessions");
+    std::fs::create_dir(root.join("archives")).unwrap();
+    std::fs::hard_link(root.join(".store.lock"), root.join("archives/.store.lock")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let destination_path = destination.path().to_owned();
+    let worker = std::thread::spawn(move || {
+        tx.send(store.export_bundle(&record.id, &destination_path))
+            .unwrap()
+    });
+    let err = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("export reacquired the primary lock")
+        .unwrap_err();
+    assert!(err.to_string().contains("share a lock file"));
+    worker.join().unwrap();
+    assert!(!root.join("archives").join(name).exists());
+    assert_eq!(target.list().unwrap(), vec![peer]);
+}
+
+#[test]
+fn replacement_exports_follow_the_case_rules_of_the_destination() {
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let store = JsonSessionStore::for_workspace(source.path()).unwrap();
+    let target = JsonSessionStore::for_workspace(dest.path()).unwrap();
+    let lower = SessionId::parse("project").unwrap();
+    let upper = SessionId::parse("PROJECT").unwrap();
+    let mut record = SessionRecord::new(store.workspace_path().to_owned(), "first");
+    record.id = lower.clone();
+    store.save(&mut record).unwrap();
+    store.export_bundle(&lower, dest.path()).unwrap();
+    let files = dest.path().join(".deep-code/sessions");
+    let insensitive = files.join("PROJECT.json").exists();
+    if !insensitive {
+        record.id = upper.clone();
+        store.save(&mut record).unwrap();
+        store.export_bundle(&upper, dest.path()).unwrap();
+        target.delete(&upper).unwrap();
+        std::fs::remove_file(files.join(".dead.PROJECT")).unwrap();
+        std::fs::hard_link(files.join(".dead.project"), files.join(".dead.PROJECT")).unwrap();
+    }
+    target.delete(&lower).unwrap();
+    let first = store.export_bundle(&lower, dest.path()).unwrap();
+    let second = store.export_bundle(&upper, dest.path()).unwrap();
+    assert_eq!(first.id == second.id, insensitive);
+    assert_eq!(
+        store.export_bundle(&lower, dest.path()).unwrap().id,
+        first.id
+    );
+    assert_eq!(
+        store.export_bundle(&upper, dest.path()).unwrap().id,
+        second.id
+    );
+    assert_eq!(
+        target.list().unwrap().len(),
+        if insensitive { 1 } else { 2 }
+    );
+}

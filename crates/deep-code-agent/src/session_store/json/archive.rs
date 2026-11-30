@@ -12,6 +12,13 @@ use crate::session_entry::{EntryKind, SessionEntry};
 
 const ARCHIVES_DIR: &str = "archives";
 
+#[derive(Clone, Copy)]
+enum ArchiveWalk {
+    Read,
+    MarkSurvivor,
+    Reclaim,
+}
+
 impl JsonSessionStore {
     pub(crate) fn save_compaction_archive(
         &self,
@@ -25,8 +32,11 @@ impl JsonSessionStore {
     }
 
     pub(crate) fn discard_compaction_archive(&self, summary_id: &str) {
-        if let Ok(id) = SessionId::parse(summary_id) {
-            let _ = self.remove_archives([id]);
+        if let Ok(id) = SessionId::parse(summary_id)
+            && let Ok(store) = self.archive_store(false)
+            && let Ok(_guard) = StoreLock::acquire(&store.directory, true, None)
+        {
+            let _ = store.remove_archive_indexes([id]);
         }
     }
 
@@ -37,83 +47,111 @@ impl JsonSessionStore {
         self.archive_store(true)?.save(record)
     }
 
-    fn archive_store(&self, create: bool) -> Result<Self, SessionStoreError> {
+    pub(in crate::session_store) fn publish_archives(
+        &self,
+        primary: &StoreLock,
+        cancel: &CancellationToken,
+        archives: impl Iterator<Item = Result<SessionRecord, serde_json::Error>>,
+    ) -> Result<(), SessionStoreError> {
+        let store = self.archive_store(true)?;
+        let guard = StoreLock::acquire_after(primary, &store.directory, Some(cancel))?;
+        for archive in archives {
+            check_scan_cancelled(cancel)?;
+            let mut record = archive.map_err(|e| SessionStoreError::Serialization {
+                message: e.to_string(),
+            })?;
+            store.publish_prepared(&super::super::prepare_record(&mut record)?, &guard)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn archive_store(&self, create: bool) -> Result<Self, SessionStoreError> {
         let directory = if create {
             crate::pinned_dir::owned_child(&self.directory, ARCHIVES_DIR)
         } else {
             self.directory.open_dir_nofollow(ARCHIVES_DIR)
         }
         .map_err(store_io)?;
-        Ok(Self {
+        Ok(self.with_archive_dir(directory))
+    }
+
+    fn with_archive_dir(&self, directory: Dir) -> Self {
+        Self {
             root: self.root.join(ARCHIVES_DIR),
             directory: Arc::new(directory),
             ..self.clone()
-        })
+        }
     }
 
     /// The caller holds the primary store's exclusive lock. Consider only
     /// segments reachable from the deleted record. A compaction may already
     /// have written a segment whose new summary is still waiting to save.
-    pub(super) fn reclaim_deleted_archive(
+    pub(super) fn reclaim_archive_head(
         &self,
-        deleted: &SessionRecord,
+        head: &SessionId,
+        primary: &StoreLock,
     ) -> Result<(), SessionStoreError> {
+        let store = match self.directory.open_dir_nofollow(ARCHIVES_DIR) {
+            Ok(dir) => self.with_archive_dir(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(store_io(e)),
+        };
+        let _guard = StoreLock::acquire_after(primary, &store.directory, None)?;
         let cancel = CancellationToken::new();
-        let mut unused = HashSet::new();
-        self.visit_archives(&deleted.entries, &cancel, |archive| {
-            unused.insert(archive.id);
+        let mut chain = Vec::new();
+        store.walk_archive_chain(head.clone(), &cancel, ArchiveWalk::Reclaim, |archive| {
+            chain.push(archive.id);
             Ok(ControlFlow::Continue(()))
         })?;
-        if unused.is_empty() {
-            return Ok(());
-        }
-        for entry in self.directory.entries().map_err(store_io)? {
-            let name = PathBuf::from(entry.map_err(store_io)?.file_name());
-            let Some(id) = name.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            if name.extension().is_none_or(|extension| extension != "json")
-                || validate_session_id(id).is_err()
-            {
-                continue;
+        let mut unused: HashSet<_> = chain.iter().cloned().collect();
+        if !unused.is_empty() {
+            for entry in self.directory.entries().map_err(store_io)? {
+                let Some(name) =
+                    reference_file_name(&self.directory, entry.map_err(store_io)?.file_name())
+                else {
+                    continue;
+                };
+                let (record, _) = self.read_while_locked(&self.root.join(name), None)?;
+                if let Some(other) = archive_id(&record.entries)? {
+                    // Any signed survivor protects its segments, including a
+                    // conversation resumed after a workspace move.
+                    store.walk_archive_chain(
+                        other,
+                        &cancel,
+                        ArchiveWalk::MarkSurvivor,
+                        |archive| {
+                            unused.remove(&archive.id);
+                            Ok(if unused.is_empty() {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            })
+                        },
+                    )?;
+                }
+                if unused.is_empty() {
+                    break;
+                }
             }
-            let (record, _) = self.read_while_locked(&self.root.join(name), None)?;
-            self.visit_archives(&record.entries, &cancel, |archive| {
-                unused.remove(&archive.id);
-                Ok(if unused.is_empty() {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                })
-            })?;
-            if unused.is_empty() {
-                return Ok(());
-            }
         }
-        self.remove_archives(unused)
+        // Even an already unlinked head can have orphan chunks after a crash.
+        store.remove_archive_indexes(chain.into_iter().rev().filter(|id| unused.contains(id)))
     }
 
-    fn remove_archives(
+    fn remove_archive_indexes(
         &self,
         archives: impl IntoIterator<Item = SessionId>,
     ) -> Result<(), SessionStoreError> {
-        let store = self.archive_store(false)?;
-        let _guard = StoreLock::acquire(&store.directory, true, None)?;
+        // Oldest first. The next newer index is the durable pointer on retry.
         for id in archives {
-            match store.directory.remove_file(format!("{}.json", id.as_str())) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(store_io(error)),
+            match self.directory.remove_file(format!("{}.json", id.as_str())) {
+                Ok(()) => self.sync_indexes()?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(store_io(e)),
             }
         }
-        #[cfg(unix)]
-        store
-            .directory
-            .open(".")
-            .and_then(|file| file.sync_all())
-            .map_err(store_io)?;
-        store.reclaim_chunks();
-        Ok(())
+        self.sync_indexes()?;
+        chunks::collect(&self.directory)
     }
 
     /// Walk newest to oldest. A segment can carry the summary of its
@@ -122,23 +160,50 @@ impl JsonSessionStore {
         &self,
         entries: &[Arc<SessionEntry>],
         cancel: &CancellationToken,
-        mut visit: impl FnMut(SessionRecord) -> Result<ControlFlow<()>, SessionStoreError>,
+        visit: impl FnMut(SessionRecord) -> Result<ControlFlow<()>, SessionStoreError>,
     ) -> Result<(), SessionStoreError> {
-        let Some(mut next) = archive_id(entries)? else {
+        let Some(head) = archive_id(entries)? else {
             return Ok(());
         };
-        let store = self.archive_store(false)?;
+        self.archive_store(false)?
+            .walk_archive_chain(head, cancel, ArchiveWalk::Read, visit)
+    }
+
+    fn walk_archive_chain(
+        &self,
+        mut next: SessionId,
+        cancel: &CancellationToken,
+        mode: ArchiveWalk,
+        mut visit: impl FnMut(SessionRecord) -> Result<ControlFlow<()>, SessionStoreError>,
+    ) -> Result<(), SessionStoreError> {
         let mut seen = HashSet::new();
         loop {
             check_scan_cancelled(cancel)?;
             if !seen.insert(next.clone()) {
                 return Err(store_io(std::io::Error::other("cyclic transcript archive")));
             }
-            let path = store.path_for(&next)?;
+            let path = self.path_for(&next)?;
             // Read the signed id directly. The normal resume loader permits
             // rebinding a copied session file to its filename.
-            let (record, _) = store.read_sized(&path, Some(cancel))?;
-            if record.id != next || record.workspace != self.workspace {
+            let read = match mode {
+                ArchiveWalk::Read => self.read_sized(&path, Some(cancel)),
+                ArchiveWalk::MarkSurvivor | ArchiveWalk::Reclaim => {
+                    self.read_while_locked(&path, Some(cancel))
+                }
+            };
+            let record = match read {
+                Ok((record, _)) => record,
+                Err(SessionStoreError::NotFound { .. }) if matches!(mode, ArchiveWalk::Reclaim) => {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            // Cleanup follows authenticated IDs inside one pinned archive directory.
+            // Its signed records can span several workspace names after a move.
+            // Readers use paths in the transcript and must still bind the workspace.
+            if record.id != next
+                || (matches!(mode, ArchiveWalk::Read) && record.workspace != self.workspace)
+            {
                 return Err(SessionStoreError::AuthenticationFailed {
                     path: path.display().to_string(),
                 });
@@ -254,7 +319,9 @@ impl JsonSessionStore {
     }
 }
 
-fn archive_id(entries: &[Arc<SessionEntry>]) -> Result<Option<SessionId>, SessionStoreError> {
+pub(in crate::session_store) fn archive_id(
+    entries: &[Arc<SessionEntry>],
+) -> Result<Option<SessionId>, SessionStoreError> {
     entries
         .iter()
         .find(|entry| has_archive(entry))
@@ -310,6 +377,9 @@ mod tests {
         sibling.entries.push(old.clone());
         store.save(&mut sibling).unwrap();
 
+        for name in ["说明", "说明.txt", "笔记.无关", "说明.json", "καφές.JSON"] {
+            store.directory.write(name, "unrelated note").unwrap();
+        }
         store.delete(&original.id).unwrap();
         assert!(present(&old));
         assert!(!present(&recent));
@@ -324,5 +394,140 @@ mod tests {
         assert!(!present(&old));
         assert!(present(&pending));
         assert!(store.take_diagnostics().is_empty());
+    }
+    #[test]
+    fn a_fenced_compaction_reclaims_only_archives_unreferenced_by_survivors() {
+        let root = tempfile::tempdir().unwrap();
+        let store = JsonSessionStore::for_workspace(root.path()).unwrap();
+        let shared = archive(
+            &store,
+            vec![Arc::new(SessionEntry::user("shared original"))],
+        );
+        let mut source = SessionRecord::new(store.workspace.clone(), "deleted");
+        source.entries.push(shared.clone());
+        store.save(&mut source).unwrap();
+        let mut survivor = SessionRecord::new(store.workspace.clone(), "survivor");
+        survivor.entries.push(shared.clone());
+        store.save(&mut survivor).unwrap();
+        let late = archive(
+            &store,
+            vec![
+                shared.clone(),
+                Arc::new(SessionEntry::user("private original")),
+            ],
+        );
+        store.delete(&source.id).unwrap();
+        let broken = store.root.join("broken.json");
+        std::fs::write(&broken, "{").unwrap();
+        source.entries = vec![late.clone()];
+        assert!(matches!(
+            store.save(&mut source),
+            Err(SessionStoreError::Deleted { .. })
+        ));
+        let archives = store.root.join(ARCHIVES_DIR);
+        assert!(archives.join(format!("{}.json", late.id)).exists());
+        std::fs::remove_file(broken).unwrap();
+        let peer = JsonSessionStore::for_workspace(root.path()).unwrap();
+        peer.save(&mut survivor).unwrap();
+        assert!(!archives.join(format!("{}.json", late.id)).exists());
+        assert!(archives.join(format!("{}.json", shared.id)).exists());
+        assert!(peer.transcript_entries(&survivor, &CancellationToken::new()).unwrap().iter()
+            .any(|e| matches!(&e.kind, EntryKind::User{content} if content.text()=="shared original")));
+    }
+
+    #[test]
+    fn moved_compacted_sessions_reclaim_private_snapshots_and_keep_shared_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old");
+        let moved = temp.path().join("moved");
+        std::fs::create_dir(&old).unwrap();
+        let store = JsonSessionStore::for_workspace(&old).unwrap();
+        let snapshots = CheckpointStore::new(&old).unwrap();
+        let (point, _) = snapshots.snapshot_created("after_turn").unwrap();
+        let shared = archive(&store, vec![Arc::new(SessionEntry::user("shared"))]);
+        let private = archive(
+            &store,
+            vec![shared.clone(), Arc::new(SessionEntry::user("private"))],
+        );
+        let mut source = SessionRecord::new(store.workspace.clone(), "source");
+        source.entries.push(private.clone());
+        source.checkpoints.push(crate::CheckpointRecord::new(
+            point,
+            TurnId::new(),
+            "after_turn",
+        ));
+        store.save(&mut source).unwrap();
+        let mut survivor = SessionRecord::new(store.workspace.clone(), "survivor");
+        survivor.entries.push(shared.clone());
+        store.save(&mut survivor).unwrap();
+        drop((snapshots, store));
+        std::fs::rename(&old, &moved).unwrap();
+        let store = JsonSessionStore::for_workspace(&moved).unwrap();
+        // Resuming a surviving record updates its workspace while its original
+        // archive remains signed under the pre-move name.
+        survivor.workspace.clone_from(&store.workspace);
+        store.save(&mut survivor).unwrap();
+        let archives = store.archive_store(false).unwrap();
+        store.delete(&source.id).unwrap();
+        assert!(
+            CheckpointStore::new(&moved)
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            archives
+                .load(&SessionId::parse(&private.id).unwrap())
+                .is_err()
+        );
+        assert!(
+            archives
+                .load(&SessionId::parse(&shared.id).unwrap())
+                .is_ok()
+        );
+        store.delete(&survivor.id).unwrap();
+        assert!(
+            archives
+                .load(&SessionId::parse(&shared.id).unwrap())
+                .is_err()
+        );
+        assert!(store.take_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn deletion_reclaims_orphan_archive_chunks_after_head_unlink() {
+        let root = tempfile::tempdir().unwrap();
+        let store = JsonSessionStore::for_workspace(root.path()).unwrap();
+        let archives = store.archive_store(true).unwrap();
+        let mut items = Vec::new();
+        for text in ["private archive", "surviving archive"] {
+            let fold = archive(&store, vec![Arc::new(SessionEntry::user(text))]);
+            let path = archives
+                .path_for(&SessionId::parse(&fold.id).unwrap())
+                .unwrap();
+            let manifest =
+                chunks::write(&archives.directory, &std::fs::read(&path).unwrap()).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+            std::fs::write(&path, manifest).unwrap();
+            let chunk = archives
+                .root
+                .join("chunks")
+                .join(format!("{}.bin", json["chunks"][0].as_str().unwrap()));
+            let mut record = SessionRecord::new(store.workspace.clone(), text);
+            record.entries.push(fold);
+            store.save(&mut record).unwrap();
+            items.push((record, path, chunk));
+        }
+        std::fs::remove_file(&items[0].1).unwrap();
+        assert!(items[0].2.exists());
+        store.delete(&items[0].0.id).unwrap();
+        assert!(!items[0].2.exists());
+        assert!(items[1].2.exists());
+        assert!(
+            store
+                .transcript_entries(&items[1].0, &CancellationToken::new())
+                .is_ok()
+        );
     }
 }
