@@ -62,13 +62,19 @@ impl TurnHandle {
                 telemetry: None,
                 error: Some("turn cancelled".into()),
             }),
-            Some(RuntimeEvent::Error { kind, message, .. }) => Some(TurnOutcome {
+            Some(RuntimeEvent::Error {
+                kind,
+                message,
+                usage,
+                ..
+            }) => Some(TurnOutcome {
                 reason: match kind {
+                    super::RuntimeFailureKind::Incomplete => FinishReason::Incomplete,
                     super::RuntimeFailureKind::StepLimit => FinishReason::StepLimit,
                     super::RuntimeFailureKind::Submission
                     | super::RuntimeFailureKind::Execution => FinishReason::Failed,
                 },
-                usage: None,
+                usage: usage.clone(),
                 telemetry: None,
                 error: Some(message.clone()),
             }),

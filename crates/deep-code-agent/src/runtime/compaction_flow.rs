@@ -226,7 +226,8 @@ impl AgentRuntime {
             if let Some(tx) = tx {
                 emit(tx, RuntimeEvent::CompactionStarted);
             }
-            self.handover_summary(model, &plan, &entries, focus, cancel)
+            let owner = active_turn.as_ref().filter(|_| trigger != Trigger::Manual);
+            self.handover_summary(model, &plan, &entries, focus, cancel, owner)
                 .await
         };
         let (summary, cut_short, mut fallback_reason) = match handover {
@@ -440,6 +441,7 @@ impl AgentRuntime {
         entries: &[Arc<SessionEntry>],
         focus: Option<&str>,
         cancel: &CancellationToken,
+        owner: Option<&TurnId>,
     ) -> Result<Handover, HandoverError> {
         let mut request = ChatRequest::streaming(
             model,
@@ -458,7 +460,7 @@ impl AgentRuntime {
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(HandoverError::Cancelled),
-            outcome = tokio::time::timeout(HANDOVER_DEADLINE, self.collect_handover(request)) => {
+            outcome = tokio::time::timeout(HANDOVER_DEADLINE, self.collect_handover(request, owner)) => {
                 outcome
                     .unwrap_or_else(|_| {
                         Err(format!("no reply within {}s", HANDOVER_DEADLINE.as_secs()))
@@ -473,42 +475,43 @@ impl AgentRuntime {
     /// any other request on the key. Opened with the turn requests' retry and
     /// guards (`open_stream`), so a transient 429 or 503 is retried rather
     /// than costing the fold.
-    async fn collect_handover(&self, request: ChatRequest) -> Result<Handover, String> {
+    async fn collect_handover(
+        &self,
+        request: ChatRequest,
+        owner: Option<&TurnId>,
+    ) -> Result<Handover, String> {
         let mut stream = self
             .open_stream(request)
             .await
             .map_err(|error| error.to_string())?;
         let mut text = String::new();
-        let mut hit_token_cap = false;
-        let mut finished = false;
+        let mut failure = None;
         while let Some(event) = stream.next().await {
             match event {
                 Ok(AgentEvent::TextDelta { text: delta }) => text.push_str(&delta),
-                Ok(AgentEvent::Error { message }) => return Err(message),
-                Err(error) => return Err(error.to_string()),
-                Ok(AgentEvent::Done { usage }) => {
-                    finished = true;
-                    if let Some(usage) = usage.as_ref() {
-                        let model = &stream.prepared_request().model;
-                        self.accumulate_request_usage(model, usage).await;
-                        // The client does not surface `finish_reason`, but a
-                        // completion that used the whole allowance is one the
-                        // provider stopped, not one the model finished.
-                        hit_token_cap = usage
-                            .completion_tokens
-                            .is_some_and(|tokens| tokens >= HANDOVER_MAX_TOKENS);
-                    }
+                Ok(AgentEvent::Error { message }) => {
+                    failure = Some(message);
+                    break;
+                }
+                Err(error) => {
+                    failure = Some(error.to_string());
                     break;
                 }
                 Ok(_) => {}
             }
         }
-        // A stream that stopped without the provider's closing chunk ended
-        // mid-reply, however clean the end looked: whatever arrived is a
-        // fragment, not a summary.
-        if !finished {
-            return Err("the reply ended before the model finished".to_string());
+        let usage = stream.take_usage();
+        if let Some(usage) = &usage {
+            self.accumulate_request_usage(owner, &stream.prepared_request().model, usage)
+                .await;
         }
+        if let Some(message) = failure {
+            return Err(message);
+        }
+        stream.finish_reason()?;
+        let hit_token_cap = usage
+            .and_then(|usage| usage.completion_tokens)
+            .is_some_and(|tokens| tokens >= HANDOVER_MAX_TOKENS);
         let text = text.trim();
         if text.is_empty() {
             return Err("empty reply".to_string());

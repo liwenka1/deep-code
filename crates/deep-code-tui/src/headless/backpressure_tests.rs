@@ -239,7 +239,7 @@ impl deep_code_agent::LlmClient for LargeReply {
         std::fs::write("turn-requested", "yes").unwrap();
         Ok(Box::pin(async_stream::try_stream! {
             yield deep_code_agent::AgentEvent::TextDelta { text: "answer".repeat(128 * 1024) };
-            yield deep_code_agent::AgentEvent::Done { usage: None };
+            yield deep_code_agent::AgentEvent::finish("stop");
         }))
     }
 }

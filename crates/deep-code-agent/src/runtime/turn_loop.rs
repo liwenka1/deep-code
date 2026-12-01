@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::compaction::estimate_token_count;
 use crate::event::AgentEvent;
-use crate::model::{ChatRequest, Usage};
+use crate::model::ChatRequest;
 use crate::runtime::AgentRuntime;
 use crate::runtime::event::{RuntimeEvent, RuntimeFailureKind, ToolCallId, TurnId, emit};
 use crate::runtime::telemetry::probe_prefix;
@@ -304,7 +304,6 @@ impl AgentRuntime {
             let mut tool_call_ids: HashMap<u32, ToolCallId> = HashMap::new();
             let mut text_buffer = String::new();
             let mut reasoning_buffer = String::new();
-            let mut last_usage: Option<Usage> = None;
             let mut failure = None;
             let mut pending = projection.has_pending;
 
@@ -371,16 +370,11 @@ impl AgentRuntime {
                         }
                         accumulator.push_delta(delta);
                     }
-                    Ok(AgentEvent::Done { usage }) => {
-                        // Price each request as it completes: a multi-tool
-                        // turn makes several, and summing here keeps turn and
-                        // session costs honest even when the turn is later
-                        // cancelled or errors out mid-way.
-                        if let Some(usage) = usage.as_ref() {
-                            self.accumulate_request_usage(model, usage).await;
-                        }
-                        last_usage = usage;
-                    }
+                    Ok(
+                        AgentEvent::Finish { .. }
+                        | AgentEvent::Usage { .. }
+                        | AgentEvent::InvalidResponse { .. },
+                    ) => {}
                     Ok(AgentEvent::Error { message }) => {
                         failure = Some(message);
                         break;
@@ -393,6 +387,11 @@ impl AgentRuntime {
             }
 
             stream_retries += stream.retries_used();
+            let usage = stream.take_usage();
+            if let Some(usage) = &usage {
+                self.accumulate_request_usage(Some(&turn_id), model, usage)
+                    .await;
+            }
 
             if cancel.is_cancelled() {
                 // Partial assistant output stays in the transcript; partial
@@ -409,24 +408,37 @@ impl AgentRuntime {
                 return;
             }
 
-            if let Some(message) = failure {
-                // Same semantics as cancellation: streamed partial output is
-                // kept (no tool_calls were pushed, so pairing is intact).
-                self.record_partial_reply(
-                    &turn_id,
-                    reply_anchor.as_ref(),
-                    text_buffer,
-                    reasoning_buffer,
-                )
-                .await;
-                self.fail_turn(&turn_id, tx, RuntimeFailureKind::Execution, message)
-                    .await;
-                return;
-            }
-
-            let calls = match accumulator.finish() {
+            // Validate the entire response before recording its calls or requesting approval.
+            let calls = match failure {
+                Some(message) if !stream.has_finish_signal() => {
+                    Err((RuntimeFailureKind::Execution, message))
+                }
+                failure => stream
+                    .finish_reason()
+                    .and_then(|reason| {
+                        if let Some(error) = failure {
+                            return Err(format!("finish_reason={reason} ({error})"));
+                        }
+                        match reason {
+                            "stop" => Ok(Vec::new()),
+                            "tool_calls" => accumulator.finish().map_err(|error| error.to_string()),
+                            reason => Err(format!("finish_reason={reason}")),
+                        }
+                    })
+                    .map_err(|detail| {
+                        (
+                            RuntimeFailureKind::Incomplete,
+                            crate::tr_with(
+                                self.ui_lang(),
+                                crate::TextId::ErrIncompleteResponse,
+                                &[("detail", &detail)],
+                            ),
+                        )
+                    }),
+            };
+            let calls = match calls {
                 Ok(calls) => calls,
-                Err(error) => {
+                Err((kind, message)) => {
                     self.record_partial_reply(
                         &turn_id,
                         reply_anchor.as_ref(),
@@ -434,13 +446,8 @@ impl AgentRuntime {
                         reasoning_buffer,
                     )
                     .await;
-                    self.fail_turn(
-                        &turn_id,
-                        tx,
-                        RuntimeFailureKind::Execution,
-                        error.to_string(),
-                    )
-                    .await;
+                    self.fail_turn_with_usage(&turn_id, tx, kind, message, usage)
+                        .await;
                     return;
                 }
             };
@@ -479,7 +486,6 @@ impl AgentRuntime {
                     self.finish_turn_cancelled(&turn_id, tx).await;
                     return;
                 }
-                let usage = last_usage.clone();
                 let telemetry = self
                     .build_turn_telemetry(
                         model,
@@ -505,7 +511,7 @@ impl AgentRuntime {
                     tx,
                     RuntimeEvent::TurnFinished {
                         turn_id: turn_id.clone(),
-                        usage: last_usage,
+                        usage,
                         telemetry: Some(telemetry),
                     },
                 );

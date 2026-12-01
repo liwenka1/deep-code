@@ -51,6 +51,8 @@ fn default_stream() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatChoice {
+    #[serde(default)]
+    pub index: u32,
     pub delta: Option<ChoiceDelta>,
     pub finish_reason: Option<String>,
 }
@@ -141,6 +143,21 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Frames report cumulative counters. Keep the latest value for each
+    /// reported field so a trailing, partial snapshot cannot erase one.
+    pub(crate) fn update_from(&mut self, latest: &Self) {
+        self.prompt_tokens = latest.prompt_tokens.or(self.prompt_tokens);
+        self.completion_tokens = latest.completion_tokens.or(self.completion_tokens);
+        self.total_tokens = latest.total_tokens.or(self.total_tokens);
+        self.reasoning_tokens = latest.reasoning_tokens.or(self.reasoning_tokens);
+        self.prompt_cache_hit_tokens = latest
+            .prompt_cache_hit_tokens
+            .or(self.prompt_cache_hit_tokens);
+        self.prompt_cache_miss_tokens = latest
+            .prompt_cache_miss_tokens
+            .or(self.prompt_cache_miss_tokens);
+    }
+
     #[must_use]
     pub fn input_tokens(&self) -> u32 {
         self.prompt_tokens.unwrap_or(0)

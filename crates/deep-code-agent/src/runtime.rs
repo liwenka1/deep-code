@@ -589,6 +589,7 @@ impl AgentRuntime {
     fn turn_start_error(&self, turn_id: Option<TurnId>, error: AgentError) -> RuntimeEvent {
         RuntimeEvent::Error {
             kind: RuntimeFailureKind::Execution,
+            usage: None,
             turn_id,
             message: error.user_message(self.ui_lang()),
         }

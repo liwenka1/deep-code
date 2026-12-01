@@ -45,7 +45,7 @@ impl LlmClient for EchoClient {
         let hint = tr(self.lang.get(), TextId::EchoOfflineHint).to_string();
         let stream = try_stream! {
             yield AgentEvent::TextDelta { text: hint };
-            yield AgentEvent::Done { usage: None };
+            yield AgentEvent::finish("stop");
         };
         Ok(Box::pin(stream))
     }

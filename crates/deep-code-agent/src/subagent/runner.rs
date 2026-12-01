@@ -224,7 +224,11 @@ mod tests {
                     },
                 });
             }
-            events.push(AgentEvent::Done { usage: None });
+            events.push(AgentEvent::finish(if first {
+                "tool_calls"
+            } else {
+                "stop"
+            }));
             Ok(Box::pin(futures_util::stream::iter(
                 events.into_iter().map(Ok),
             )))

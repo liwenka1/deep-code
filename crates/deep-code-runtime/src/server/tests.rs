@@ -514,7 +514,7 @@ impl deep_code_agent::LlmClient for ToolCallingClient {
                     text: "done".to_string(),
                 };
             }
-            yield deep_code_agent::AgentEvent::Done { usage: None };
+            yield deep_code_agent::AgentEvent::finish(if turn == 0 { "tool_calls" } else { "stop" });
         };
         Ok(Box::pin(stream))
     }

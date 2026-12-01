@@ -156,7 +156,7 @@ mod tests {
         events.push(AgentEvent::TextDelta {
             text: text.to_string(),
         });
-        events.push(AgentEvent::Done { usage: None });
+        events.push(AgentEvent::finish("stop"));
         events
     }
 
@@ -173,7 +173,7 @@ mod tests {
                     }),
                 },
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ]
     }
 

@@ -9,19 +9,53 @@ use crate::model::{StreamChunk, ToolCallDelta, Usage};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
-    TextDelta { text: String },
-    ReasoningDelta { text: String },
-    ToolCallDelta { delta: ToolCallDelta },
-    Done { usage: Option<Usage> },
-    Error { message: String },
+    TextDelta {
+        text: String,
+    },
+    ReasoningDelta {
+        text: String,
+    },
+    ToolCallDelta {
+        delta: ToolCallDelta,
+    },
+    /// One choice reported its provider finish_reason.
+    Finish {
+        reason: String,
+    },
+    /// A usage snapshot for the request, possibly sent after its finish reason.
+    Usage {
+        usage: Usage,
+    },
+    /// Malformed response metadata. Drain the remaining frames for usage.
+    InvalidResponse {
+        detail: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl AgentEvent {
+    #[must_use]
+    pub fn finish(reason: impl Into<String>) -> Self {
+        Self::Finish {
+            reason: reason.into(),
+        }
+    }
 }
 
 #[must_use]
 pub fn chunk_to_events(chunk: StreamChunk) -> Vec<AgentEvent> {
     let mut events = Vec::new();
-    let mut saw_finish = false;
 
-    for choice in chunk.choices {
+    // This client requests one choice. A finish from an alternative must
+    // never authorize calls accumulated for choice zero.
+    if chunk.choices.len() > 1 || chunk.choices.iter().any(|choice| choice.index != 0) {
+        events.push(AgentEvent::InvalidResponse {
+            detail: "expected a single model choice at index 0".into(),
+        });
+    }
+    for choice in chunk.choices.into_iter().filter(|choice| choice.index == 0) {
         if let Some(delta) = choice.delta {
             if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
                 events.push(AgentEvent::TextDelta { text });
@@ -40,21 +74,12 @@ pub fn chunk_to_events(chunk: StreamChunk) -> Vec<AgentEvent> {
             }
         }
 
-        saw_finish |= choice.finish_reason.is_some();
+        if let Some(reason) = choice.finish_reason {
+            events.push(AgentEvent::finish(reason));
+        }
     }
-
-    // `usage` is request-level, so a request emits at most one `Done` carrying
-    // it. Collapsing across choices matters when a provider streams n>1 choices
-    // that each report a finish_reason — one `Done` per choice would make the
-    // turn loop count the request's usage several times.
-    if saw_finish {
-        events.push(AgentEvent::Done {
-            usage: chunk.usage.clone(),
-        });
-    } else if events.is_empty() && chunk.usage.is_some() {
-        // A trailing usage-only chunk (no finish_reason, no content) still
-        // carries the request's final usage.
-        events.push(AgentEvent::Done { usage: chunk.usage });
+    if let Some(usage) = chunk.usage {
+        events.push(AgentEvent::Usage { usage });
     }
 
     events
@@ -66,9 +91,10 @@ mod tests {
     use crate::model::{ChatChoice, ChoiceDelta};
 
     #[test]
-    fn chunk_to_events_emits_text_and_done() {
+    fn chunk_preserves_text_finish_and_usage() {
         let chunk = StreamChunk {
             choices: vec![ChatChoice {
+                index: 0,
                 delta: Some(ChoiceDelta {
                     content: Some("hello".to_string()),
                     reasoning_content: None,
@@ -88,37 +114,42 @@ mod tests {
                 AgentEvent::TextDelta {
                     text: "hello".to_string()
                 },
-                AgentEvent::Done {
-                    usage: Some(Usage {
+                AgentEvent::finish("stop"),
+                AgentEvent::Usage {
+                    usage: Usage {
                         total_tokens: Some(3),
                         ..Usage::default()
-                    })
+                    }
                 }
             ]
         );
     }
 
     #[test]
-    fn multiple_finished_choices_emit_a_single_done() {
-        // A provider streaming n>1 choices that each report a finish_reason must
-        // still yield ONE Done — usage is request-level, so a Done per choice
-        // would make the turn loop count the request's cost several times.
-        let finished = || ChatChoice {
+    fn conflicting_reasons_survive_the_decoder_with_one_request_usage() {
+        let finished = |reason: &str| ChatChoice {
+            index: 0,
             delta: None,
-            finish_reason: Some("stop".to_string()),
+            finish_reason: Some(reason.into()),
+        };
+        let usage = Usage {
+            total_tokens: Some(5),
+            ..Usage::default()
         };
         let chunk = StreamChunk {
-            choices: vec![finished(), finished()],
-            usage: Some(Usage {
-                total_tokens: Some(5),
-                ..Usage::default()
-            }),
+            choices: vec![finished("stop"), finished("length")],
+            usage: Some(usage.clone()),
         };
-
-        let dones = chunk_to_events(chunk)
-            .into_iter()
-            .filter(|event| matches!(event, AgentEvent::Done { .. }))
-            .count();
-        assert_eq!(dones, 1, "two finished choices must collapse to one Done");
+        assert_eq!(
+            chunk_to_events(chunk),
+            [
+                AgentEvent::InvalidResponse {
+                    detail: "expected a single model choice at index 0".into()
+                },
+                AgentEvent::finish("stop"),
+                AgentEvent::finish("length"),
+                AgentEvent::Usage { usage }
+            ]
+        );
     }
 }

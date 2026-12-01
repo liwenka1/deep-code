@@ -19,7 +19,7 @@ async fn a_long_write_turn_restores_every_argument_and_completed_result() {
                     ),
                 })
                 .collect();
-            events.push(AgentEvent::Done { usage: None });
+            events.push(AgentEvent::finish("tool_calls"));
             events
         })
         .collect();

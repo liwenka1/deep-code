@@ -463,6 +463,18 @@ impl AgentRuntime {
         kind: RuntimeFailureKind,
         message: String,
     ) {
+        self.fail_turn_with_usage(turn_id, tx, kind, message, None)
+            .await;
+    }
+
+    pub(super) async fn fail_turn_with_usage(
+        &self,
+        turn_id: &TurnId,
+        tx: &mpsc::UnboundedSender<RuntimeEvent>,
+        kind: RuntimeFailureKind,
+        message: String,
+        usage: Option<crate::Usage>,
+    ) {
         let mut message =
             crate::error::redact_api_key(self.config.api_key.as_deref(), message, false);
         let Some(closed) = self.close_turn(turn_id, Some(&message)).await else {
@@ -489,6 +501,7 @@ impl AgentRuntime {
             tx,
             RuntimeEvent::Error {
                 kind,
+                usage,
                 turn_id: Some(turn_id.clone()),
                 message,
             },

@@ -223,6 +223,9 @@ impl LlmClient for DeepSeekClient {
                     yield event;
                 }
                 result?;
+                if decoder.terminated {
+                    break;
+                }
             }
 
             for event in decoder.finish()? {
@@ -319,6 +322,7 @@ async fn read_error_body(response: reqwest::Response) -> Result<(String, bool), 
 /// until a blank line dispatches the event; comment lines (`:`) and other
 /// fields (`event:`, `id:`, `retry:`) are ignored.
 pub(crate) struct SseDecoder {
+    terminated: bool,
     buffer: Vec<u8>,
     data: String,
     /// Ceiling on what may sit undispatched here — see [`Self::with_limit`].
@@ -346,6 +350,7 @@ impl SseDecoder {
             buffer: Vec::new(),
             data: String::new(),
             limit_bytes,
+            terminated: false,
         }
     }
 
@@ -374,6 +379,9 @@ impl SseDecoder {
     /// Feed one network chunk, retaining completed events before a later error.
     fn push(&mut self, bytes: &[u8], events: &mut Vec<AgentEvent>) -> AgentResult<()> {
         for fragment in bytes.split_inclusive(|&byte| byte == b'\n') {
+            if self.terminated {
+                break;
+            }
             self.check_limit(fragment.len())?;
             let Some(line) = fragment.strip_suffix(b"\n") else {
                 self.buffer.extend_from_slice(fragment);
@@ -426,14 +434,18 @@ impl SseDecoder {
             return Ok(());
         }
         let data = std::mem::take(&mut self.data);
-        events.extend(parse_sse_data(&data)?);
+        if data.trim() == "[DONE]" {
+            self.terminated = true;
+        } else {
+            events.extend(parse_sse_data(&data)?);
+        }
         Ok(())
     }
 }
 
 pub(crate) fn parse_sse_data(data: &str) -> AgentResult<Vec<AgentEvent>> {
     let data = data.trim();
-    if data.is_empty() || data == "[DONE]" {
+    if data.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -515,8 +527,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_sse_data_treats_done_marker_as_transport_terminator() {
-        assert_eq!(parse_sse_data("[DONE]").unwrap(), Vec::new());
+    fn done_marker_ends_transport_without_a_finish_reason() {
+        let mut decoder = SseDecoder::new();
+        let frame = format!("data: [DONE]\n\ndata: {CHUNK}\n\n");
+        assert!(
+            decode_chunk(&mut decoder, frame.as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(decoder.terminated);
+        assert!(
+            decode_chunk(&mut decoder, frame.as_bytes())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -646,11 +670,11 @@ mod tests {
             while let Some(event) = events.next().await {
                 match event.expect("stream event decodes") {
                     AgentEvent::TextDelta { text: delta } => text.push_str(&delta),
-                    AgentEvent::Done { .. } => saw_done = true,
+                    AgentEvent::Finish { reason } => saw_done = reason == "stop",
                     _ => {}
                 }
             }
-            assert!(saw_done, "stream must terminate with a Done event");
+            assert!(saw_done, "model must finish with stop");
             assert!(
                 !text.trim().is_empty(),
                 "model must stream non-empty text, got none"

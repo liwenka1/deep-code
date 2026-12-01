@@ -115,19 +115,27 @@ pub struct TurnTelemetry {
 
 impl AgentRuntime {
     /// Accumulate one completed request's usage into the turn- and
-    /// session-level totals. Called at every stream `Done`: a multi-tool turn
+    /// session-level totals. Called once per request with reported usage. A multi-tool turn
     /// makes several requests, and pricing only the final one (or none, when
     /// the turn is cancelled mid-way) under-counts real spend.
-    pub(super) async fn accumulate_request_usage(&self, model: &str, usage: &Usage) {
+    pub(super) async fn accumulate_request_usage(
+        &self,
+        owner: Option<&super::TurnId>,
+        model: &str,
+        usage: &Usage,
+    ) {
         let request_cost = calculate_turn_cost(model, usage);
         let cache_hit = usage.prompt_cache_hit_tokens.unwrap_or(0);
         let cache_miss = usage.prompt_cache_miss_tokens.unwrap_or(0);
         let savings = crate::pricing::cache_savings(model, cache_hit);
         let mut state = self.state.lock().await;
-        state.turn_cost.usd += request_cost.usd;
-        state.turn_cost.cny += request_cost.cny;
-        state.turn_cache_hit_tokens += u64::from(cache_hit);
-        state.turn_cache_miss_tokens += u64::from(cache_miss);
+        // The request can settle after its turn was cancelled and replaced.
+        if owner.is_some() && owner == state.current_turn_id.as_ref() {
+            state.turn_cost.usd += request_cost.usd;
+            state.turn_cost.cny += request_cost.cny;
+            state.turn_cache_hit_tokens += u64::from(cache_hit);
+            state.turn_cache_miss_tokens += u64::from(cache_miss);
+        }
         state.session_cost.usd += request_cost.usd;
         state.session_cost.cny += request_cost.cny;
         state.session_cache_hit_tokens += u64::from(cache_hit);

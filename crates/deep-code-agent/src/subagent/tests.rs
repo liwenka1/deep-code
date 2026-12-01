@@ -53,7 +53,7 @@ None.
                 for token in text.split_inclusive('\n') {
                     yield AgentEvent::TextDelta { text: token.to_string() };
                 }
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("stop");
             };
             Ok(Box::pin(stream))
         }
@@ -80,7 +80,7 @@ None.
                 yield AgentEvent::TextDelta {
                     text: "### SUMMARY\nok\n\n### EVIDENCE\nNone.\n\n### CHANGES\nNone.\n\n### RISKS\nNone.\n\n### BLOCKERS\nNone.\n".to_string(),
                 };
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("stop");
             };
             Ok(Box::pin(stream))
         }
@@ -122,7 +122,7 @@ None.
                         text: "### SUMMARY\nok\n\n### EVIDENCE\nNone.\n\n### CHANGES\nNone.\n\n### RISKS\nNone.\n\n### BLOCKERS\nNone.\n".to_string(),
                     };
                 }
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish(if first { "tool_calls" } else { "stop" });
             };
             Ok(Box::pin(stream))
         }
@@ -165,7 +165,7 @@ None.
             tokio::time::sleep(Duration::from_secs(5)).await;
             let stream = try_stream! {
                 yield AgentEvent::TextDelta { text: "late".to_string() };
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("stop");
             };
             Ok(Box::pin(stream))
         }
@@ -188,7 +188,7 @@ None.
         async fn stream_chat(&self, _request: ChatRequest) -> AgentResult<AgentEventStream> {
             let stream = try_stream! {
                 futures_util::future::pending::<()>().await;
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("stop");
             };
             Ok(Box::pin(stream))
         }
@@ -229,7 +229,7 @@ None.
                         }),
                     },
                 };
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("tool_calls");
             };
             Ok(Box::pin(stream))
         }

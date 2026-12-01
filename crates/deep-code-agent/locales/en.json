@@ -284,6 +284,7 @@
   "ErrMissingApiKey": "Missing DeepSeek API key; set the DEEPSEEK_API_KEY environment variable, or get one at https://platform.deepseek.com\n1. Register and create an API key at https://platform.deepseek.com\n2. export DEEPSEEK_API_KEY=sk-...\n3. If your network to DeepSeek is unstable, try a proxy or mirror endpoint (deep-code defaults to https://api.deepseek.com/beta)",
   "ErrHttp": "HTTP request failed: {error}\nCould not reach DeepSeek — check your network, proxy settings, or the DeepSeek endpoint; configure a working proxy if your connection is unstable.",
   "ErrApiGeneric": "API error ({status}): {message}",
+  "ErrIncompleteResponse": "Model response incomplete ({detail}).",
   "ErrParse": "Failed to parse the provider response: {detail}",
   "ErrSerde": "Serialization error: {detail}",
   "ErrRequestTimeout": "Request timed out: no DeepSeek response headers within {seconds}s\nNetwork or DeepSeek is slow — retry, or raise provider.timeout_secs.",

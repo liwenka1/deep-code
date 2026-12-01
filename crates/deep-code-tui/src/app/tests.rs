@@ -2832,6 +2832,7 @@ fn error_event_flushes_partial_assistant_before_error_cell() {
 
     app.apply_runtime_event(RuntimeEvent::Error {
         kind: deep_code_agent::RuntimeFailureKind::Execution,
+        usage: None,
         turn_id: Some(turn_id),
         message: "boom".to_string(),
     });
@@ -3752,7 +3753,7 @@ impl deep_code_agent::LlmClient for StallingSummaryClient {
                 std::future::pending::<()>().await;
             }
             yield deep_code_agent::AgentEvent::TextDelta { text: "ok".to_string() };
-            yield deep_code_agent::AgentEvent::Done { usage: None };
+            yield deep_code_agent::AgentEvent::finish("stop");
         };
         Ok(Box::pin(stream))
     }
@@ -4016,6 +4017,7 @@ fn long_failed_turns_and_long_compactions_notify() {
         std::time::Instant::now().checked_sub(NOTIFY_MIN_TURN + std::time::Duration::from_secs(1));
     app.apply_runtime_event(RuntimeEvent::Error {
         kind: deep_code_agent::RuntimeFailureKind::Execution,
+        usage: None,
         turn_id: None,
         message: "boom".to_string(),
     });
@@ -4212,7 +4214,7 @@ impl deep_code_agent::LlmClient for RefusingClient {
         });
         Ok(Box::pin(async_stream::try_stream! {
             if accepted {
-                yield deep_code_agent::AgentEvent::Done { usage: None };
+                yield deep_code_agent::AgentEvent::finish("stop");
             } else {
                 yield deep_code_agent::AgentEvent::Error {
                     message: "provider rejected the prompt".into(),
@@ -5047,7 +5049,7 @@ impl deep_code_agent::LlmClient for BriefCapturingClient {
         *self.last_user_message.lock().unwrap() = last;
         let stream = async_stream::try_stream! {
             yield deep_code_agent::AgentEvent::TextDelta { text: "ok".to_string() };
-            yield deep_code_agent::AgentEvent::Done { usage: None };
+            yield deep_code_agent::AgentEvent::finish("stop");
         };
         Ok(Box::pin(stream))
     }

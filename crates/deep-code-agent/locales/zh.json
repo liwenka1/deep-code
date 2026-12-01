@@ -284,6 +284,7 @@
   "ErrMissingApiKey": "缺少 DeepSeek API Key；请设置环境变量 DEEPSEEK_API_KEY，或在 https://platform.deepseek.com 获取密钥\n1. 在 https://platform.deepseek.com 注册并创建 API Key\n2. export DEEPSEEK_API_KEY=sk-...\n3. 国内网络若连接不稳定，可尝试代理或镜像端点（deep-code 默认使用 https://api.deepseek.com/beta）",
   "ErrHttp": "HTTP 请求失败：{error}\n网络连接 DeepSeek 失败，请检查本机网络、代理设置或 DeepSeek endpoint；国内网络不稳定时建议配置可用代理。",
   "ErrApiGeneric": "API 错误 ({status})：{message}",
+  "ErrIncompleteResponse": "模型回复未完成（{detail}）。",
   "ErrParse": "无法解析 provider 响应：{detail}",
   "ErrSerde": "序列化错误：{detail}",
   "ErrRequestTimeout": "请求超时：{seconds}s 内未收到 DeepSeek 响应头\n网络或 DeepSeek 服务响应缓慢：请检查网络后重试，或调大 provider.timeout_secs。",

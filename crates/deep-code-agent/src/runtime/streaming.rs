@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use crate::client::{AgentEventStream, LlmClient};
 use crate::error::{AgentError, AgentResult};
 use crate::event::AgentEvent;
-use crate::model::ChatRequest;
+use crate::model::{ChatRequest, Usage};
 use crate::model_registry::supports_vision_for_model;
 use crate::runtime::AgentRuntime;
 
@@ -45,11 +45,74 @@ pub(super) struct GuardedStream {
     retries_used: u32,
     backoff: Duration,
     any_content: bool,
-    saw_done: bool,
+    end: RequestEnd,
     finished: bool,
 }
 
+/// Metadata belongs to one request, including any frames between its finish
+/// reason and the end of the transport.
+#[derive(Default)]
+struct RequestEnd {
+    reason: Option<String>,
+    conflict: Option<String>,
+    has_tool_calls: bool,
+    usage: Option<Usage>,
+}
+
+impl RequestEnd {
+    fn observe(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::Usage { usage } => {
+                self.usage.get_or_insert_default().update_from(usage);
+            }
+            AgentEvent::Finish { reason } => match &self.reason {
+                Some(first) if first != reason => {
+                    self.conflict.get_or_insert_with(|| {
+                        format!("conflicting finish_reason values: {first} and {reason}")
+                    });
+                }
+                None => self.reason = Some(reason.clone()),
+                _ => {}
+            },
+            AgentEvent::TextDelta { .. }
+            | AgentEvent::ReasoningDelta { .. }
+            | AgentEvent::ToolCallDelta { .. } => {
+                self.has_tool_calls |= matches!(event, AgentEvent::ToolCallDelta { .. });
+                if let Some(reason) = &self.reason {
+                    self.conflict.get_or_insert_with(|| {
+                        format!("model sent content after finish_reason={reason}")
+                    });
+                }
+            }
+            AgentEvent::InvalidResponse { detail } => {
+                self.conflict.get_or_insert_with(|| detail.clone());
+            }
+            AgentEvent::Error { .. } => {}
+        }
+    }
+}
+
 impl GuardedStream {
+    pub(super) fn has_finish_signal(&self) -> bool {
+        self.end.reason.is_some() || self.end.conflict.is_some()
+    }
+
+    pub(super) fn finish_reason(&self) -> Result<&str, String> {
+        if let Some(conflict) = &self.end.conflict {
+            return Err(conflict.clone());
+        }
+        match (self.end.reason.as_deref(), self.end.has_tool_calls) {
+            (None, _) => Err("the reply ended before the model sent finish_reason".into()),
+            (Some("stop"), true) => Err("finish_reason=stop with pending tool calls".into()),
+            (Some("tool_calls"), false) => Err("finish_reason=tool_calls without any calls".into()),
+            (Some(reason), _) => Ok(reason),
+        }
+    }
+
+    pub(super) fn take_usage(&mut self) -> Option<Usage> {
+        self.end.usage.take()
+    }
+
     pub(super) fn prepared_request(&self) -> &ChatRequest {
         &self.request
     }
@@ -91,16 +154,11 @@ impl GuardedStream {
                 }
                 Ok(None) => {
                     self.finished = true;
-                    if !self.saw_done {
-                        return Some(Err(AgentError::Parse(
-                            "the reply ended before the model finished".to_string(),
-                        )));
-                    }
                     return None;
                 }
                 Ok(Some(Ok(event))) => {
                     self.any_content = true;
-                    self.saw_done |= matches!(event, AgentEvent::Done { .. });
+                    self.end.observe(&event);
                     self.bytes_seen += event_content_len(&event) as u64;
                     if self.bytes_seen > self.max_bytes {
                         self.finished = true;
@@ -222,7 +280,7 @@ impl AgentRuntime {
             retries_used,
             backoff,
             any_content: false,
-            saw_done: false,
+            end: RequestEnd::default(),
             finished: false,
         })
     }
@@ -236,7 +294,9 @@ fn event_content_len(event: &AgentEvent) -> usize {
             .as_ref()
             .and_then(|function| function.arguments.as_ref())
             .map_or(0, String::len),
-        AgentEvent::Done { .. } | AgentEvent::Error { .. } => 0,
+        AgentEvent::Finish { reason } => reason.len(),
+        AgentEvent::InvalidResponse { detail } => detail.len(),
+        AgentEvent::Usage { .. } | AgentEvent::Error { .. } => 0,
     }
 }
 

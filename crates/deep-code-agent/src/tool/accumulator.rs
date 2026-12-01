@@ -1,6 +1,6 @@
 //! Reassembly of streamed tool-call deltas into complete [`ToolCall`]s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -33,6 +33,27 @@ impl ToolCallAccumulator {
         let index = delta.index.unwrap_or(0);
         let call = self.calls.entry(index).or_default();
 
+        if delta
+            .call_type
+            .as_deref()
+            .is_some_and(|kind| kind != "function")
+            || call
+                .id
+                .as_ref()
+                .zip(delta.id.as_ref())
+                .is_some_and(|(a, b)| a != b)
+            || call
+                .name
+                .as_ref()
+                .zip(delta.function.as_ref().and_then(|f| f.name.as_ref()))
+                .is_some_and(|(a, b)| a != b)
+        {
+            self.error = Some(ToolError::InvalidArguments {
+                name: call_name(call, index),
+                message: format!("inconsistent function call at index {index}"),
+            });
+            return;
+        }
         if let Some(id) = delta.id {
             call.id = Some(id);
         }
@@ -78,24 +99,36 @@ impl ToolCallAccumulator {
         let mut calls = self.calls.into_iter().collect::<Vec<_>>();
         calls.sort_by_key(|(index, _)| *index);
 
+        let mut ids = HashSet::new();
         calls
             .into_iter()
             .map(|(index, call)| {
-                let id = call.id.unwrap_or_else(|| format!("call_{index}"));
-                let name = call.name.ok_or_else(|| ToolError::InvalidArguments {
-                    name: id.clone(),
-                    message: "missing function name".to_string(),
+                let id = call.id.filter(|id| !id.trim().is_empty()).ok_or_else(|| {
+                    ToolError::InvalidArguments {
+                        name: format!("call at index {index}"),
+                        message: "missing tool call id".into(),
+                    }
                 })?;
-                let arguments = if call.arguments.trim().is_empty() {
-                    Value::Object(Default::default())
-                } else {
-                    serde_json::from_str(&call.arguments).map_err(|error| {
+                if !ids.insert(id.clone()) {
+                    return Err(ToolError::InvalidArguments {
+                        name: id,
+                        message: "duplicate tool call id".into(),
+                    });
+                }
+                let name = call
+                    .name
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or_else(|| ToolError::InvalidArguments {
+                        name: id.clone(),
+                        message: "missing function name".to_string(),
+                    })?;
+                let arguments =
+                    Value::Object(serde_json::from_str(&call.arguments).map_err(|error| {
                         ToolError::InvalidArguments {
                             name: name.clone(),
                             message: error.to_string(),
                         }
-                    })?
-                };
+                    })?);
 
                 Ok(ToolCall {
                     id,

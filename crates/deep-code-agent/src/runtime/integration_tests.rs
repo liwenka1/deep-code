@@ -13,6 +13,9 @@ use crate::model_registry::{DEEPSEEK_FLASH, DEEPSEEK_V4_PRO};
 use crate::session_store::SessionStore;
 use crate::tool::{MockEchoTool, Tool, ToolError, ToolRegistry, ToolResultStatus};
 
+#[path = "request_finish_tests.rs"]
+mod request_finish_tests;
+
 #[path = "storage_tests.rs"]
 mod storage_tests;
 
@@ -126,9 +129,9 @@ async fn premature_eof_never_executes_a_write_from_an_unfinished_batch() {
             ),
         }];
         if finished {
-            script.push(AgentEvent::Done { usage: None });
+            script.push(AgentEvent::finish("tool_calls"));
         }
-        let client = ScriptedClient::new(vec![script, vec![AgentEvent::Done { usage: None }]]);
+        let client = ScriptedClient::new(vec![script, vec![AgentEvent::finish("stop")]]);
         let runtime = AgentRuntime::with_config(
             client,
             crate::workspace_tools::workspace_tool_registry(workspace.path()).unwrap(),
@@ -215,8 +218,11 @@ async fn superseded_error_or_completed_reply_stays_with_its_request() {
                     yield AgentEvent::ToolCallDelta {
                         delta: tool_call_delta("stale_call", "read_file", r#"{"message":"old task"}"#),
                     };
-                    yield AgentEvent::Done { usage: None };
+                    yield AgentEvent::finish("tool_calls");
                 }
+                yield AgentEvent::Usage {
+                    usage: Usage { prompt_cache_hit_tokens: Some(7), ..Usage::default() },
+                };
                 // Force a successor to arrive in the same poll as the old
                 // provider error or EOF, past select!'s cancellation check.
                 let runtime = holder.lock().unwrap().take().unwrap();
@@ -269,6 +275,12 @@ async fn superseded_error_or_completed_reply_stays_with_its_request() {
             Some("partial reasoning")
         );
         assert!(runtime.live_turn_id().await.is_some());
+        let state = runtime.state.lock().await;
+        assert_eq!(state.session_cache_hit_tokens, 7);
+        assert_eq!(
+            state.turn_cache_hit_tokens, 0,
+            "old request billed the successor"
+        );
     }
 }
 
@@ -571,7 +583,7 @@ async fn one_provider_delta_maps_to_exactly_one_runtime_event() {
         AgentEvent::ReasoningDelta {
             text: "think".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::default());
 
@@ -597,13 +609,13 @@ async fn approve_path_feeds_tool_result_into_next_turn() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "thanks".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
@@ -662,7 +674,7 @@ async fn an_approval_park_does_not_refill_the_turns_step_budget() {
                 AgentEvent::ToolCallDelta {
                     delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ]
         })
         .collect();
@@ -707,13 +719,13 @@ async fn yolo_mode_auto_approves_gated_tool_without_parking() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools())
@@ -748,7 +760,7 @@ async fn default_mode_still_parks_gated_tool() {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
     let mut rx = runtime.submit_user("please echo").await;
@@ -767,7 +779,7 @@ async fn accept_edits_requires_approval_to_cancel_a_background_job() {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta("call_1", "job", r#"{"action":"cancel","job_id":"job_1"}"#),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let registry = crate::shell_tools::ShellTools::new(workspace.path())
         .unwrap()
@@ -830,7 +842,7 @@ async fn accept_edits_requires_approval_for_network_tools() {
                 r#"{"url":"https://example.com/"}"#,
             ),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let mut registry = ToolRegistry::with_mock_tools();
     registry.register(NetworkMockTool).unwrap();
@@ -861,13 +873,13 @@ async fn accept_edits_runs_a_bounded_fs_edit_without_asking() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", "shell", r#"{"command": "mkdir sub"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let registry = crate::shell_tools::ShellTools::new(workspace.path())
@@ -934,7 +946,7 @@ async fn accept_edits_does_not_cover_an_env_prefixed_fs_edit() {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta("call_1", "shell", r#"{"command": "PATH=evil mkdir sub"}"#),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let registry = crate::shell_tools::ShellTools::new(workspace.path())
         .unwrap()
@@ -1008,13 +1020,13 @@ async fn batch_runs_parallel_safe_agent_calls_concurrently() {
             AgentEvent::ToolCallDelta {
                 delta: indexed_tool_call_delta(1, "call_2", "agent", "{}"),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "synthesized".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1068,13 +1080,13 @@ async fn gated_agent_dispatches_leave_the_parallel_group_and_face_the_gate() {
                 AgentEvent::ToolCallDelta {
                     delta: indexed_tool_call_delta(1, "call_2", "agent", implementer),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ],
             vec![
                 AgentEvent::TextDelta {
                     text: "synthesized".to_string(),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("stop"),
             ],
         ])
     };
@@ -1175,7 +1187,7 @@ async fn session_consent_on_an_agent_dispatch_does_not_cover_later_dispatches() 
             AgentEvent::TextDelta {
                 text: text.to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ]
     };
     let dispatch_turn = |id: &str, arguments: &str| {
@@ -1183,7 +1195,7 @@ async fn session_consent_on_an_agent_dispatch_does_not_cover_later_dispatches() 
             AgentEvent::ToolCallDelta {
                 delta: indexed_tool_call_delta(0, id, "agent", arguments),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ]
     };
     let client = ScriptedClient::new(vec![
@@ -1275,7 +1287,7 @@ async fn snapshot_failure_warns_and_the_turn_still_runs_observed() {
         AgentEvent::TextDelta {
             text: "hello".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let mut warnings = Vec::new();
     let runtime = AgentRuntime::new(client, ToolRegistry::new())
@@ -1331,13 +1343,13 @@ async fn deny_path_records_denied_tool_message_and_continues() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "ok".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
@@ -1372,13 +1384,13 @@ async fn unattended_denial_note_replaces_the_denied_by_user_text() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "ok".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
@@ -1483,7 +1495,7 @@ async fn plain_response_yields_assistant_message_and_finish() {
         AgentEvent::TextDelta {
             text: "hello".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::default());
 
@@ -1509,7 +1521,7 @@ async fn plain_response_emits_structured_lifecycle_events() {
         AgentEvent::TextDelta {
             text: "hello".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::default());
 
@@ -1557,13 +1569,13 @@ async fn tool_turn_emits_structured_tool_and_approval_events() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
@@ -1651,7 +1663,7 @@ async fn tool_call_updates_reuse_stable_id_for_delta_fragments_without_id() {
                 }),
             },
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
 
@@ -1678,7 +1690,7 @@ async fn invalid_tool_arguments_error_keeps_turn_id() {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"unterminated""#),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
 
@@ -1768,7 +1780,7 @@ async fn turn_snapshots_emit_checkpoint_events() {
         AgentEvent::TextDelta {
             text: "done".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::default())
         .with_checkpoints(workspace.path(), &mut Vec::new());
@@ -1805,7 +1817,7 @@ async fn persistent_runtime_records_checkpoint_metadata() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("tool", AutoEchoTool::NAME, "{}"),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         ok_turn(),
         vec![AgentEvent::Error {
@@ -1870,7 +1882,7 @@ async fn restore_refuses_while_a_turn_is_in_progress() {
         AgentEvent::TextDelta {
             text: "done".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let runtime = AgentRuntime::with_new_session(
         client,
@@ -1924,7 +1936,7 @@ async fn checkpoint_metadata_is_capped_like_the_snapshot_store() {
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ]
     };
     let client = ScriptedClient::new(vec![turn(), turn(), turn(), turn()]);
@@ -1987,7 +1999,7 @@ async fn an_appended_turn_reports_a_stable_prefix() {
             AgentEvent::TextDelta {
                 text: "ok".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ]
     };
     let client = ScriptedClient::new(vec![turn(), turn(), turn()]);
@@ -2026,7 +2038,7 @@ async fn a_compacted_prefix_reports_changed() {
             AgentEvent::TextDelta {
                 text: "ok".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ]
     };
     const TURNS: usize = 8;
@@ -2098,7 +2110,7 @@ async fn stale_approval_id_cannot_authorize_reused_model_call_id() {
                     &serde_json::json!({"message": message}).to_string(),
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ]
     };
     let runtime = AgentRuntime::new(
@@ -2163,7 +2175,7 @@ async fn invalid_typed_arguments_return_to_model_before_any_approval() {
                 AgentEvent::ToolCallDelta {
                     delta: tool_call_delta("invalid", MockEchoTool::NAME, r#"{"message": 42}"#),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ],
             ok_turn(),
         ]),
@@ -2223,19 +2235,19 @@ async fn session_approval_skips_future_prompts_for_same_tool() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"one"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_2", MockEchoTool::NAME, r#"{"message":"two"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
@@ -2294,13 +2306,13 @@ async fn superseded_approval_cannot_execute_record_consent_or_drive_the_successo
                 AgentEvent::ToolCallDelta {
                     delta: tool_call_delta("old_call", MockEchoTool::NAME, r#"{"message":"old"}"#),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ],
             vec![
                 AgentEvent::TextDelta {
                     text: "new reply".into(),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("stop"),
             ],
         ]);
         let runtime = AgentRuntime::with_config(
@@ -2412,19 +2424,19 @@ async fn the_record_says_when_a_human_was_asked() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"one"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_2", MockEchoTool::NAME, r#"{"message":"two"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::with_new_session(
@@ -2487,7 +2499,7 @@ async fn accept_edits_requires_approval_for_a_networked_fs_command() {
                 r#"{"command":"mkdir sub","network":true}"#,
             ),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let mut registry = ToolRegistry::default();
     registry.register(FakeShellTool).unwrap();
@@ -2516,13 +2528,13 @@ async fn yolo_mode_auto_approves_network_declaration_with_grant() {
                     r#"{"command":"git push origin main","network":true}"#,
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let mut registry = ToolRegistry::default();
@@ -2562,7 +2574,7 @@ async fn session_approval_remembers_network_command_identity() {
                     r#"{"command":"git push origin main","network":true}"#,
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::ToolCallDelta {
@@ -2572,13 +2584,13 @@ async fn session_approval_remembers_network_command_identity() {
                     r#"{"command":"git push origin main --tags","network":true}"#,
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let mut registry = ToolRegistry::default();
@@ -2635,7 +2647,7 @@ async fn session_approval_of_an_offline_command_does_not_cover_its_network_varia
                     r#"{"command":"cargo clippy --version"}"#,
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::ToolCallDelta {
@@ -2645,19 +2657,19 @@ async fn session_approval_of_an_offline_command_does_not_cover_its_network_varia
                     r#"{"command":"cargo clippy --help","network":true}"#,
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_3", "shell", r#"{"command":"cargo clippy -q"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let mut registry = ToolRegistry::default();
@@ -2714,13 +2726,13 @@ async fn config_auto_allow_exact_name_runs_gated_tool_without_prompt() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let config = AgentConfig {
@@ -2771,7 +2783,7 @@ async fn config_auto_allow_does_not_apply_inside_a_subagent() {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let config = AgentConfig {
         approval_auto_allow: vec![MockEchoTool::NAME.to_string()],
@@ -2817,7 +2829,7 @@ async fn config_auto_allow_prefix_of_a_name_does_not_pre_approve() {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let config = AgentConfig {
         approval_auto_allow: vec!["mock_".to_string()],
@@ -2846,7 +2858,7 @@ async fn late_approval_after_cancel_is_rejected_without_restarting_the_turn() {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"a"}"#),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
 
@@ -2931,13 +2943,13 @@ async fn write_file_appends_lsp_diagnostics_to_session() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", "write_file", args),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "fixed".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, workspace_tool_registry(dir.path()).unwrap())
@@ -2977,7 +2989,7 @@ async fn persistence_saves_messages_and_turns() {
         AgentEvent::TextDelta {
             text: "hello".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let runtime = AgentRuntime::with_new_session(
         client,
@@ -3009,7 +3021,7 @@ async fn persistence_saves_reasoning_content() {
         AgentEvent::TextDelta {
             text: "hello".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let runtime = AgentRuntime::with_new_session(
         client,
@@ -3048,7 +3060,7 @@ async fn session_updated_reports_authoritative_metadata() {
         AgentEvent::TextDelta {
             text: "hello".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let runtime = AgentRuntime::with_new_session(
         client,
@@ -3113,7 +3125,7 @@ async fn a_later_request_error_preserves_the_completed_tool_exchange() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"executed"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![AgentEvent::Error {
             message: "provider interrupted".into(),
@@ -3163,7 +3175,7 @@ async fn missing_confirmed_image_during_approval_does_not_block_the_tool_result(
                         r#"{"message":"completed"}"#,
                     ),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ],
             ok_turn(),
         ]),
@@ -3533,13 +3545,13 @@ async fn persistence_saves_tool_exchange_results() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "thanks".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::with_new_session(
@@ -3590,13 +3602,13 @@ async fn resumed_runtime_continues_conversation() {
             AgentEvent::TextDelta {
                 text: "hello".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "world".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::with_new_session(
@@ -3622,7 +3634,7 @@ async fn resumed_runtime_continues_conversation() {
             AgentEvent::TextDelta {
                 text: "world".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ]]),
         ToolRegistry::default(),
         record,
@@ -3664,7 +3676,7 @@ async fn session_cost_persists_across_resume() {
         prompt_cache_miss_tokens: Some(600),
     };
     let model = crate::config::AgentConfig::builtin().model;
-    runtime.accumulate_request_usage(&model, &usage).await;
+    runtime.accumulate_request_usage(None, &model, &usage).await;
     let live_cost = runtime.state.lock().await.session_cost;
     runtime.persist().await;
     runtime.shutdown().await;
@@ -3769,13 +3781,13 @@ async fn multi_tool_turn_executes_all_auto_calls_in_order_and_persists() {
                     r#"{"message":"two"}"#,
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::with_new_session(
@@ -3853,13 +3865,13 @@ async fn multi_tool_turn_mixes_auto_and_approval_calls() {
                     r#"{"message":"gated"}"#,
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, registry_with_auto_and_mock());
@@ -3912,13 +3924,13 @@ async fn multi_tool_turn_serializes_two_approvals() {
                     r#"{"message":"second"}"#,
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, registry_with_auto_and_mock());
@@ -3975,13 +3987,13 @@ async fn multi_tool_turn_denying_one_call_keeps_batch_running() {
                     r#"{"message":"second"}"#,
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, registry_with_auto_and_mock());
@@ -4059,7 +4071,7 @@ impl LlmClient for HangThenRecoverClient {
                 futures_util::future::pending::<()>().await;
             } else {
                 yield AgentEvent::TextDelta { text: "recovered".to_string() };
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("stop");
             }
         };
         let stream: Pin<Box<dyn Stream<Item = AgentResult<AgentEvent>> + Send>> = Box::pin(stream);
@@ -4121,7 +4133,7 @@ async fn cancel_while_waiting_approval_synthesizes_results_for_batch() {
         AgentEvent::ToolCallDelta {
             delta: indexed_tool_call_delta(1, "call_2", MockEchoTool::NAME, r#"{"message":"b"}"#),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::with_mock_tools());
 
@@ -4245,7 +4257,7 @@ impl LlmClient for AttemptScriptClient {
                 }
                 AttemptBehavior::Text(text) => {
                     yield AgentEvent::TextDelta { text };
-                    yield AgentEvent::Done { usage: None };
+                    yield AgentEvent::finish("stop");
                 }
             }
         };
@@ -4459,7 +4471,7 @@ async fn cancel_turn_when_idle_is_silent_noop() {
         AgentEvent::TextDelta {
             text: "hello".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]]);
     let runtime = AgentRuntime::new(client, ToolRegistry::default());
 
@@ -4485,7 +4497,7 @@ async fn repeated_tool_errors_keep_the_configured_model() {
             AgentEvent::ToolCallDelta {
                 delta: indexed_tool_call_delta(1, "c2", FailingTool::NAME, "{}"),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         ok_turn(),
         ok_turn(),
@@ -4558,13 +4570,13 @@ async fn boundary_denials_trip_the_breaker_with_add_dir_guidance() {
             outside_write_delta(0, &target),
             outside_write_delta(1, &target),
             outside_write_delta(2, &target),
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "unreachable".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let config = AgentConfig {
@@ -4611,13 +4623,13 @@ async fn two_boundary_denials_stay_below_the_breaker_limit() {
         vec![
             outside_write_delta(0, &target),
             outside_write_delta(1, &target),
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "understood, asking the user".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let config = AgentConfig {
@@ -4723,7 +4735,7 @@ async fn shutdown_cancels_live_turn_and_waits_for_finalize() {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta("call_1", ParkUntilCancelledTool::NAME, "{}"),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let mut registry = ToolRegistry::default();
     registry
@@ -4755,13 +4767,13 @@ async fn tool_reported_spend_folds_into_session_totals() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", SpendReportingTool::NAME, "{}"),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let mut registry = ToolRegistry::default();
@@ -4819,16 +4831,18 @@ async fn multi_request_turn_accumulates_cost_across_requests() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
             },
-            AgentEvent::Done {
-                usage: Some(usage_first.clone()),
+            AgentEvent::finish("tool_calls"),
+            AgentEvent::Usage {
+                usage: usage_first.clone(),
             },
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done {
-                usage: Some(usage_second.clone()),
+            AgentEvent::finish("stop"),
+            AgentEvent::Usage {
+                usage: usage_second.clone(),
             },
         ],
     ]);
@@ -4898,7 +4912,7 @@ fn request_root_script(target: &std::path::Path) -> Vec<AgentEvent> {
                 .to_string(),
             ),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]
 }
 
@@ -4930,13 +4944,13 @@ async fn root_grant_with_unknown_arguments_bounces_without_prompting() {
                     .to_string(),
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "ok".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, registry).with_boundary(Some(policy.clone()));
@@ -5039,13 +5053,13 @@ async fn approved_root_grant_widens_the_boundary_live() {
                     .to_string(),
                 ),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     // AcceptEdits: write_file auto-approves, the root grant must NOT.
@@ -5114,7 +5128,7 @@ async fn denied_root_grant_grants_nothing_and_says_so() {
             AgentEvent::TextDelta {
                 text: "ok".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, registry).with_boundary(Some(policy.clone()));
@@ -5174,7 +5188,7 @@ async fn approved_root_grant_persists_into_the_session_record() {
             AgentEvent::TextDelta {
                 text: "ok".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::from_session_record(
@@ -5230,7 +5244,7 @@ async fn root_grant_refuses_when_the_target_changes_under_the_approval() {
             AgentEvent::TextDelta {
                 text: "ok".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, registry).with_boundary(Some(policy.clone()));
@@ -5299,7 +5313,7 @@ async fn unresolvable_root_grant_bounces_without_prompting() {
             AgentEvent::TextDelta {
                 text: "ok".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let runtime = AgentRuntime::new(client, registry).with_boundary(Some(policy.clone()));
@@ -5456,7 +5470,7 @@ fn shell_script(id: &str, command: &str) -> Vec<AgentEvent> {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta(id, "shell", &format!(r#"{{"command":"{command}"}}"#)),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]
 }
 
@@ -5465,7 +5479,7 @@ fn done_script() -> Vec<AgentEvent> {
         AgentEvent::TextDelta {
             text: "done".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]
 }
 
@@ -5629,13 +5643,13 @@ async fn a_steered_prompt_is_injected_at_the_next_tool_boundary() {
             AgentEvent::ToolCallDelta {
                 delta: tool_call_delta("call_1", AutoEchoTool::NAME, r#"{"message":"hi"}"#),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("tool_calls"),
         ],
         vec![
             AgentEvent::TextDelta {
                 text: "done".to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ],
     ]);
     let mut registry = ToolRegistry::with_mock_tools();
@@ -5799,7 +5813,7 @@ impl LlmClient for RefusingClient {
         let text = format!("reply {call}");
         let stream = try_stream! {
             yield AgentEvent::TextDelta { text };
-            yield AgentEvent::Done { usage: None };
+            yield AgentEvent::finish("stop");
         };
         let stream: Pin<Box<dyn Stream<Item = AgentResult<AgentEvent>> + Send>> = Box::pin(stream);
         Ok(stream)
@@ -5911,7 +5925,7 @@ async fn compact_now_folds_history_and_reports_a_short_one_as_a_no_op() {
             AgentEvent::TextDelta {
                 text: text.to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ]
     };
     let client = ScriptedClient::new(vec![
@@ -5996,7 +6010,7 @@ async fn compacting_only_short_messages_reports_a_context_that_grew() {
             AgentEvent::TextDelta {
                 text: text.to_string(),
             },
-            AgentEvent::Done { usage: None },
+            AgentEvent::finish("stop"),
         ]
     };
     let handover = format!(
@@ -6053,6 +6067,7 @@ async fn unreadable_attachment_is_reported_on_its_turn_without_sending_partial_i
             kind,
             turn_id,
             message,
+            ..
         } = event
         {
             assert_eq!(kind, RuntimeFailureKind::Submission);
@@ -6191,7 +6206,7 @@ async fn the_same_image_turn_is_accepted_on_flash() {
     let image = dir.path().join("shot.png");
     std::fs::write(&image, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1]).unwrap();
 
-    let client = ScriptedClient::new(vec![vec![AgentEvent::Done { usage: None }]]);
+    let client = ScriptedClient::new(vec![vec![AgentEvent::finish("stop")]]);
     let config = AgentConfig {
         model: DEEPSEEK_FLASH.to_string(),
         ..AgentConfig::builtin()
@@ -6245,7 +6260,7 @@ async fn a_turn_past_four_fifths_of_its_budget_is_asked_to_hand_over() {
                         r#"{"message":"hi"}"#,
                     ),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ]
         })
         .collect();
@@ -6253,7 +6268,7 @@ async fn a_turn_past_four_fifths_of_its_budget_is_asked_to_hand_over() {
         AgentEvent::TextDelta {
             text: "handing over".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]);
 
     let runtime = AgentRuntime::with_system_prompt(
@@ -6323,7 +6338,7 @@ async fn the_hard_end_of_the_budget_still_stops_the_turn() {
                         r#"{"message":"hi"}"#,
                     ),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ]
         })
         .collect();
@@ -6371,7 +6386,7 @@ async fn yolo_mode_still_parks_an_irreversible_command() {
                 r#"{"command":"git push --force origin main","network":true}"#,
             ),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let runtime = AgentRuntime::new(client, registry)
         .with_permission_mode(SharedPermissionMode::new(PermissionMode::Yolo));
@@ -6395,7 +6410,7 @@ async fn standing_consents_never_cover_an_irreversible_command() {
         AgentEvent::ToolCallDelta {
             delta: tool_call_delta("call_publish", "shell", r#"{"command":"npm publish"}"#),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("tool_calls"),
     ]]);
     let config = crate::config::AgentConfig {
         approval_auto_allow: vec!["shell".to_string()],
@@ -6509,7 +6524,7 @@ fn ok_turn() -> Vec<AgentEvent> {
         AgentEvent::TextDelta {
             text: "ok".to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]
 }
 
@@ -6537,7 +6552,7 @@ async fn restoring_round_ten_keeps_its_files_attachments_and_context() {
                 AgentEvent::ToolCallDelta {
                     delta: tool_call_delta("read-ten", AutoEchoTool::NAME, &arguments),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ]);
         }
         script.push(ok_turn());
@@ -6768,7 +6783,7 @@ async fn compaction_asks_the_model_for_a_handover_summary() {
         AgentEvent::TextDelta {
             text: handover.to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let client = CapturingClient {
@@ -6942,7 +6957,7 @@ fn handover_reply(text: &str) -> Vec<AgentEvent> {
         AgentEvent::TextDelta {
             text: text.to_string(),
         },
-        AgentEvent::Done { usage: None },
+        AgentEvent::finish("stop"),
     ]
 }
 
@@ -7014,7 +7029,7 @@ async fn compacting_after_a_cancelled_turn_still_asks_the_model() {
                 *self.handovers.lock().unwrap() += 1;
                 let stream = try_stream! {
                     yield AgentEvent::TextDelta { text: "# handover\n- the model wrote this".to_string() };
-                    yield AgentEvent::Done { usage: None };
+                    yield AgentEvent::finish("stop");
                 };
                 return Ok(Box::pin(stream));
             }
@@ -7034,7 +7049,7 @@ async fn compacting_after_a_cancelled_turn_still_asks_the_model() {
             self.started.notify_one();
             let stream = try_stream! {
                 std::future::pending::<()>().await;
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("stop");
             };
             Ok(Box::pin(stream))
         }
@@ -7130,7 +7145,7 @@ async fn an_esc_during_a_threshold_compaction_folds_nothing() {
             self.started.notify_one();
             let stream = try_stream! {
                 std::future::pending::<()>().await;
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("stop");
             };
             Ok(Box::pin(stream))
         }
@@ -7242,7 +7257,7 @@ async fn a_threshold_compaction_runs_at_most_once_per_turn() {
                                 r#"{"message":"hi"}"#,
                             ),
                         },
-                        AgentEvent::Done { usage: None },
+                        AgentEvent::finish("tool_calls"),
                     ]
                 } else {
                     ok_turn()
@@ -7344,7 +7359,7 @@ async fn a_failed_threshold_compaction_is_skipped_for_the_turn() {
                                 r#"{"message":"hi"}"#,
                             ),
                         },
-                        AgentEvent::Done { usage: None },
+                        AgentEvent::finish("tool_calls"),
                     ]
                 } else {
                     ok_turn()
@@ -7425,11 +7440,12 @@ async fn a_summary_that_hits_the_token_cap_is_marked_cut_short() {
             AgentEvent::TextDelta {
                 text: "# handover\n## 已完成 / Done so far\n- a lot".to_string(),
             },
-            AgentEvent::Done {
-                usage: Some(crate::model::Usage {
+            AgentEvent::finish("length"),
+            AgentEvent::Usage {
+                usage: crate::model::Usage {
                     completion_tokens: Some(12_000),
                     ..Default::default()
-                }),
+                },
             },
         ])
     });
@@ -7488,7 +7504,7 @@ async fn a_turn_that_lands_while_compact_writes_is_kept() {
             let stream = try_stream! {
                 gate.notified().await;
                 yield AgentEvent::TextDelta { text: "# handover".to_string() };
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("stop");
             };
             Ok(Box::pin(stream))
         }
@@ -7556,8 +7572,9 @@ async fn a_fold_saves_its_summary_and_cost_with_the_entries_it_describes() {
             AgentEvent::TextDelta {
                 text: "# handover".to_string(),
             },
-            AgentEvent::Done {
-                usage: Some(usage.clone()),
+            AgentEvent::finish("stop"),
+            AgentEvent::Usage {
+                usage: usage.clone(),
             },
         ])
     });
@@ -7649,7 +7666,7 @@ async fn a_cancelled_turn_cannot_spend_the_next_turns_threshold_fold() {
                     self.started.notify_one();
                     let stream = try_stream! {
                         std::future::pending::<()>().await;
-                        yield AgentEvent::Done { usage: None };
+                        yield AgentEvent::finish("stop");
                     };
                     return Ok(Box::pin(stream));
                 }
@@ -7794,7 +7811,7 @@ async fn a_cancel_as_the_summary_finishes_folds_nothing() {
                 } else {
                     yield AgentEvent::TextDelta { text: "ok".to_string() };
                 }
-                yield AgentEvent::Done { usage: None };
+                yield AgentEvent::finish("stop");
             };
             Ok(Box::pin(stream))
         }
@@ -7855,7 +7872,7 @@ async fn turn_handle_keeps_one_stream_across_approvals_and_uses_the_real_limit_r
                 AgentEvent::ToolCallDelta {
                     delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ],
             ok_turn(),
         ]);
@@ -7897,7 +7914,7 @@ async fn turn_handle_receives_parked_cancellation_and_supersession() {
                 AgentEvent::ToolCallDelta {
                     delta: tool_call_delta("call_1", MockEchoTool::NAME, r#"{"message":"hi"}"#),
                 },
-                AgentEvent::Done { usage: None },
+                AgentEvent::finish("tool_calls"),
             ],
             ok_turn(),
         ]);
@@ -8251,7 +8268,7 @@ async fn a_new_tool_image_is_delivered_when_flash_is_configured() {
                     AgentEvent::ToolCallDelta {
                         delta: tool_call_delta("capture", "read_file", "{}"),
                     },
-                    AgentEvent::Done { usage: None },
+                    AgentEvent::finish("tool_calls"),
                 ],
                 ok_turn(),
                 ok_turn(),
@@ -8335,7 +8352,7 @@ async fn many_small_patches_in_one_turn_persist_bounded_details_and_recoverable_
             ),
         });
     }
-    batch.push(AgentEvent::Done { usage: None });
+    batch.push(AgentEvent::finish("tool_calls"));
     let runtime = AgentRuntime::with_new_session(
         ScriptedClient::new(vec![batch, ok_turn()]),
         crate::workspace_tools::workspace_tool_registry(workspace.clone()).unwrap(),
@@ -8585,7 +8602,7 @@ async fn a_long_patch_turn_keeps_all_results_and_recoverable_archived_details() 
                     }
                 })
                 .collect();
-            events.push(AgentEvent::Done { usage: None });
+            events.push(AgentEvent::finish("tool_calls"));
             events
         })
         .collect();
@@ -8933,7 +8950,7 @@ async fn image_report_retention_stays_bounded_across_explicit_model_changes_and_
                     AgentEvent::ToolCallDelta {
                         delta: tool_call_delta(&call_id, "read_file", "{}"),
                     },
-                    AgentEvent::Done { usage: None },
+                    AgentEvent::finish("tool_calls"),
                 ]
             } else {
                 // Compaction's tool-less handover receives a short summary.

@@ -58,6 +58,8 @@ impl From<&str> for ToolCallId {
 pub enum RuntimeFailureKind {
     Submission,
     Execution,
+    /// The provider reply could not be committed as a complete model step.
+    Incomplete,
     StepLimit,
 }
 
@@ -207,6 +209,8 @@ pub enum RuntimeEvent {
     /// are stale or absent return ApprovalError without ending the live turn.
     Error {
         kind: RuntimeFailureKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<TurnId>,
         message: String,
@@ -524,6 +528,7 @@ mod tests {
             (
                 RuntimeEvent::Error {
                     kind: crate::RuntimeFailureKind::Execution,
+                    usage: None,
                     turn_id: Some(turn.clone()),
                     message: "e".to_string(),
                 },
@@ -576,6 +581,7 @@ mod tests {
             },
             RuntimeEvent::Error {
                 kind: crate::RuntimeFailureKind::Execution,
+                usage: None,
                 turn_id: None,
                 message: "e".to_string(),
             },

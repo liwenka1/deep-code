@@ -445,6 +445,7 @@ text_ids! {
     ErrApiGeneric,
     // 上下文超长且已无法再压缩时的错误:必须给出路,而不是只报数字。
     ErrParse,
+    ErrIncompleteResponse,
     ErrSerde,
     ErrRequestTimeout,
     ErrStreamStalled,
