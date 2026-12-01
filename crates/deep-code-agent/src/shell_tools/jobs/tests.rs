@@ -24,7 +24,7 @@ fn snapshot_distinguishes_inline_omission_from_ring_eviction_in_source_bytes() {
     ] {
         let buffer = SharedBuffer::default();
         buffer.push(&source);
-        let snapshot = buffer.snapshot(max_chars);
+        let snapshot = buffer.snapshot(max_chars, false);
         assert_eq!(snapshot.omitted_bytes, 0, "the ring still holds all bytes");
         assert_eq!(snapshot.inline_omitted_bytes, omitted);
         assert_eq!(snapshot.text, expected);
@@ -32,7 +32,7 @@ fn snapshot_distinguishes_inline_omission_from_ring_eviction_in_source_bytes() {
     }
     let buffer = SharedBuffer(Arc::new(Mutex::new(RingBuffer::new(4))));
     buffer.push("界xy".as_bytes());
-    let snapshot = buffer.snapshot(2);
+    let snapshot = buffer.snapshot(2, false);
     assert_eq!(snapshot.text, "xy");
     assert_eq!(snapshot.omitted_bytes, 1);
     assert_eq!(snapshot.inline_omitted_bytes, 3);
@@ -325,9 +325,9 @@ async fn a_drain_timeout_marks_only_the_blocked_stream_incomplete() {
         stderr.finish_stream(None);
 
         let (blocked, complete) = if blocked_stdout {
-            (stdout.snapshot(64), stderr.snapshot(64))
+            (stdout.snapshot(64, false), stderr.snapshot(64, false))
         } else {
-            (stderr.snapshot(64), stdout.snapshot(64))
+            (stderr.snapshot(64, false), stdout.snapshot(64, false))
         };
         assert!(complete.finished);
         assert!(complete.capture_complete);
@@ -372,9 +372,17 @@ async fn a_reader_join_failure_marks_only_its_own_stream_incomplete() {
         stdout.finish_stream(None);
         stderr.finish_stream(None);
         let (failed, complete, stream) = if failed_stdout {
-            (stdout.snapshot(64), stderr.snapshot(64), "stdout")
+            (
+                stdout.snapshot(64, false),
+                stderr.snapshot(64, false),
+                "stdout",
+            )
         } else {
-            (stderr.snapshot(64), stdout.snapshot(64), "stderr")
+            (
+                stderr.snapshot(64, false),
+                stdout.snapshot(64, false),
+                "stderr",
+            )
         };
         assert!(complete.capture_complete);
         assert!(complete.read_error.is_none());
@@ -442,7 +450,7 @@ async fn a_drain_timeout_keeps_the_foreground_spills_writable_for_later_steps() 
             (&stderr, &err_path, &expected_err),
         ] {
             assert_eq!(std::fs::read(path).unwrap(), *expected);
-            let running = buffer.snapshot(32);
+            let running = buffer.snapshot(32, false);
             assert!(
                 !running.finished,
                 "only the whole run can finish its streams"
@@ -452,7 +460,7 @@ async fn a_drain_timeout_keeps_the_foreground_spills_writable_for_later_steps() 
             assert!(running.read_error.is_some());
 
             buffer.finish_stream(None);
-            let finished = buffer.snapshot(32);
+            let finished = buffer.snapshot(32, false);
             assert!(finished.finished);
             assert_eq!(finished.read_error, running.read_error);
             assert!(
@@ -851,6 +859,104 @@ fn two_stream_job(stdout: SharedBuffer, stderr: SharedBuffer) -> JobState {
     JobState {
         stderr,
         ..plain_job(stdout)
+    }
+}
+
+#[test]
+fn failed_streams_surface_numbered_diagnostics_evicted_from_the_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("replay.log");
+    let stdout = SharedBuffer::with_spill(path.clone());
+    let mut log =
+        b"PASS error_handler\n0 failed\nFAIL sample 347 expected 1250, got None\n".to_vec();
+    log.extend_from_slice("FAIL sample 498 错误\n".as_bytes());
+    log.extend(
+        "PASS verified sample\n"
+            .repeat(JOB_BUFFER_BYTES / 12)
+            .bytes(),
+    );
+    log.extend_from_slice(b"FAIL sample 899 (already in tail)\n");
+    for piece in log.chunks(31) {
+        stdout.push(piece);
+    }
+    stdout.finish_stream(None);
+    let mut job = plain_job(stdout);
+    job.status = JobStatus::Failed;
+    job.exit_code = Some(1);
+    let out = job_output("job_replay", &job, INLINE_STREAM_CHARS);
+    let text = out.content.text();
+    assert!(text.contains("[earlier stdout diagnostic lines]\n3 | FAIL sample 347 expected 1250, got None\n4 | FAIL sample 498 错误\n"));
+    assert_eq!(text.matches("FAIL sample 899").count(), 1);
+    assert!(text.chars().count() <= crate::runtime::tool_result::TOOL_OUTPUT_BUDGET);
+    let details = out.details.unwrap();
+    let stream = &details["stdout"];
+    assert!(stream["omitted_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(std::fs::read(path).unwrap(), log);
+    assert!(!stream["text"].as_str().unwrap().contains("347"));
+    assert!(
+        crate::tool::details::compact_details(&details)["stdout"]["diagnostic_lines"]
+            .as_str()
+            .unwrap()
+            .contains("FAIL sample 347")
+    );
+
+    for status in [
+        JobStatus::Completed,
+        JobStatus::Cancelled,
+        JobStatus::Running,
+        JobStatus::TimedOut,
+    ] {
+        job.status = status;
+        assert!(
+            !job_output("job_replay", &job, INLINE_STREAM_CHARS)
+                .content
+                .text()
+                .contains("earlier stdout diagnostic")
+        );
+    }
+}
+
+#[test]
+fn diagnostic_capture_bounds_long_lines_and_leaves_cursor_pages_byte_exact() {
+    let buffer = SharedBuffer::default();
+    let mut bytes = b"error[E0308]: expected number ".to_vec();
+    bytes.extend(vec![b'x'; JOB_BUFFER_BYTES * 2]);
+    buffer.push(&bytes);
+    buffer.finish_stream(None);
+    let snap = buffer.snapshot(INLINE_STREAM_CHARS, true);
+    assert!(snap.diagnostic_lines.starts_with("1 | error[E0308]"));
+    assert!(snap.diagnostic_lines.ends_with("…\n"));
+    assert!(snap.diagnostic_lines.len() < 300);
+    assert!(snap.text.len() + snap.diagnostic_lines.chars().count() <= INLINE_STREAM_CHARS);
+    let page = buffer
+        .page(
+            super::super::JobStream::Stderr,
+            Some(snap.inline_omitted_bytes as u64),
+            128,
+        )
+        .unwrap();
+    assert_eq!(page.text, "x".repeat(128));
+}
+
+#[test]
+fn a_diagnostic_displaced_from_the_tail_still_appears_once() {
+    for failure in ["FAIL two", "FAIL two: expected 1"] {
+        let buffer = SharedBuffer::default();
+        buffer.push(b"FAIL first\n");
+        buffer.push(&[b'x'; 200]);
+        buffer.push(format!("\n{failure}\n").as_bytes());
+        buffer.push(&vec![b'.'; 159 - failure.len()]);
+        // The plain tail starts exactly at the second failure. Showing the
+        // first diagnostic shifts either part or all of that line out.
+        let stream = buffer.snapshot(160, true);
+        assert!(stream.diagnostic_lines.contains("1 | FAIL first"));
+        assert!(
+            stream
+                .diagnostic_lines
+                .contains(&format!("3 | {failure}\n"))
+        );
+        assert!(!stream.text.contains("FAIL two"));
+        assert!(stream.text.len() + stream.diagnostic_lines.len() <= 160);
     }
 }
 

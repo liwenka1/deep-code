@@ -942,6 +942,17 @@ fn summarize_execution(details: &serde_json::Value) -> Option<String> {
         "{job}: {status} exit={exit} ({})",
         truncate_chars(command, 80)
     );
+    for (name, stream) in [("stdout", stdout), ("stderr", stderr)] {
+        if let Some(lines) = stream
+            .get("diagnostic_lines")
+            .and_then(serde_json::Value::as_str)
+        {
+            summary.push_str(&format!(
+                "; {name}: {}",
+                truncate_chars(&collapse_whitespace(lines), 220)
+            ));
+        }
+    }
     if let Some(error) = object
         .get("input_error")
         .and_then(serde_json::Value::as_str)
@@ -971,7 +982,12 @@ fn summarize_execution(details: &serde_json::Value) -> Option<String> {
                 });
             summary.push_str(&format!("; {name} truncated"));
             if let Some(omitted) = omitted.filter(|bytes| *bytes > 0) {
-                summary.push_str(&format!(" ({omitted} bytes omitted inline)"));
+                let location = if stream.contains_key("diagnostic_lines") {
+                    "before tail"
+                } else {
+                    "omitted inline"
+                };
+                summary.push_str(&format!(" ({omitted} bytes {location})"));
             }
             if let Some(spill) = stream.get("spill").filter(|spill| spill.is_object()) {
                 if let Some(path) = spill.get("path").and_then(serde_json::Value::as_str) {

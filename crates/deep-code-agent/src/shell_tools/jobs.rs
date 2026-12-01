@@ -14,6 +14,7 @@ use tokio::process::{Child, ChildStdin};
 use crate::tool::ToolError;
 use crate::workspace_policy::invalid;
 
+mod diagnostics;
 mod render;
 #[cfg(test)]
 pub(super) use render::{job_details, job_text_snapshot, shell_text_output};
@@ -296,6 +297,9 @@ pub(super) struct ExecutionSnapshot {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct StreamSnapshot {
     pub(super) text: String,
+    /// Numbered diagnostic excerpts from before the displayed tail of a failed command.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(super) diagnostic_lines: String,
     pub(super) total_bytes: usize,
     /// Bytes evicted from the in-memory ring; inline truncation is separate.
     pub(super) omitted_bytes: usize,
@@ -346,8 +350,12 @@ impl ExecutionSnapshot {
             network: job.network,
             stdin_open: job.input.as_ref().is_some_and(|input| input.is_open()),
             input_error: job.input_error.clone(),
-            stdout: job.stdout.snapshot(max_chars),
-            stderr: job.stderr.snapshot(max_chars),
+            stdout: job
+                .stdout
+                .snapshot(max_chars, job.status == JobStatus::Failed),
+            stderr: job
+                .stderr
+                .snapshot(max_chars, job.status == JobStatus::Failed),
         }
     }
 }
@@ -538,6 +546,8 @@ impl SharedBuffer {
 
     pub(super) fn finish_stream(&self, error: Option<String>) {
         let mut ring = self.0.lock().expect("output buffer lock poisoned");
+        let end = ring.total_len;
+        ring.diagnostics.finish_line(end);
         ring.finished = true;
         if let Some(error) = error {
             ring.read_error.get_or_insert(error);
@@ -626,16 +636,33 @@ impl SharedBuffer {
         })
     }
 
-    fn snapshot(&self, max_chars: usize) -> StreamSnapshot {
+    fn snapshot(&self, max_chars: usize, failed: bool) -> StreamSnapshot {
         let mut ring = self.0.lock().expect("output buffer lock poisoned");
         let bytes: Vec<_> = ring.bytes.iter().copied().collect();
         let full = String::from_utf8_lossy(&bytes);
         let count = full.chars().count();
-        let skipped_chars = count.saturating_sub(max_chars);
-        let text = full.chars().skip(skipped_chars).collect();
         let omitted_bytes = ring.omitted_len();
-        let inline_omitted_bytes = omitted_bytes + lossy_prefix_bytes(&bytes, skipped_chars);
         let inline_truncated = omitted_bytes > 0 || count > max_chars;
+        let mut skipped_chars = count.saturating_sub(max_chars);
+        let mut inline_omitted_bytes = omitted_bytes + lossy_prefix_bytes(&bytes, skipped_chars);
+        let mut diagnostic_lines = String::new();
+        if failed && inline_truncated && max_chars > 0 {
+            // An excerpt can push another captured failure out of the tail.
+            // Each advance adds a line from the bounded diagnostic index.
+            loop {
+                diagnostic_lines = ring
+                    .diagnostics
+                    .omitted_excerpt(inline_omitted_bytes, max_chars / 3);
+                let tail_chars = max_chars - diagnostic_lines.chars().count();
+                let next_skipped = count.saturating_sub(tail_chars);
+                if next_skipped == skipped_chars {
+                    break;
+                }
+                skipped_chars = next_skipped;
+                inline_omitted_bytes = omitted_bytes + lossy_prefix_bytes(&bytes, skipped_chars);
+            }
+        }
+        let text = full.chars().skip(skipped_chars).collect();
         let spill = if inline_truncated {
             ring.spill.as_mut().and_then(|spill| {
                 let info = spill.info();
@@ -649,6 +676,7 @@ impl SharedBuffer {
         };
         StreamSnapshot {
             text,
+            diagnostic_lines,
             total_bytes: ring.total_len,
             omitted_bytes,
             inline_omitted_bytes,
@@ -807,6 +835,7 @@ pub(super) struct SpillInfo {
 #[derive(Debug)]
 struct RingBuffer {
     bytes: VecDeque<u8>,
+    diagnostics: diagnostics::DiagnosticLines,
     capacity: usize,
     total_len: usize,
     spill: Option<Spill>,
@@ -821,6 +850,7 @@ impl RingBuffer {
             // the full 128 KiB per buffer (256 KiB per `shell` call, both
             // streams) even for `echo hi`, and every call kept a record.
             bytes: VecDeque::new(),
+            diagnostics: diagnostics::DiagnosticLines::default(),
             capacity,
             total_len: 0,
             spill: None,
@@ -841,6 +871,7 @@ impl RingBuffer {
         if let Some(spill) = self.spill.as_mut() {
             spill.offer(self.total_len, &self.bytes, bytes);
         }
+        self.diagnostics.push(bytes, self.total_len);
         self.total_len += bytes.len();
         for byte in bytes {
             if self.bytes.len() == self.capacity {

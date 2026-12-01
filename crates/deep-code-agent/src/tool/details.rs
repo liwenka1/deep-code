@@ -92,6 +92,10 @@ pub(crate) fn compact_details(details: &Value) -> Value {
                 )
                 .into(),
             );
+            if let Some(lines) = stream.get("diagnostic_lines").and_then(Value::as_str) {
+                compact[name]["diagnostic_lines"] =
+                    crate::text_util::truncate_chars(lines, 220).into();
+            }
         }
     }
     if let Some(page) = details.get("output_page") {

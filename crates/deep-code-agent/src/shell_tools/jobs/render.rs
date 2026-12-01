@@ -137,6 +137,12 @@ fn render_snapshot(snapshot: &ExecutionSnapshot, denial: Option<&str>) -> String
         out.push_str("(no output)\n");
     }
     for (name, stream) in [("stdout", &snapshot.stdout), ("stderr", &snapshot.stderr)] {
+        if !stream.diagnostic_lines.is_empty() {
+            out.push_str(&format!(
+                "[earlier {name} diagnostic lines]\n{}",
+                stream.diagnostic_lines
+            ));
+        }
         if !stream.text.is_empty() {
             out.push_str(&format!("[{name}]\n{}", stream.text));
             if !out.ends_with('\n') {

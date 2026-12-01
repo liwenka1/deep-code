@@ -894,7 +894,7 @@ fn execution_summary_reads_nested_stream_state_and_reports_incomplete_capture() 
     let details = serde_json::json!({
         "job_id": "job_1", "status": "failed", "exit_code": 2,
         "command": "run-check", "input_error": "pipe closed",
-        "stdout": { "text": "normal output", "inline_truncated": true,
+        "stdout": { "text": "normal output", "diagnostic_lines": "38 | FAIL bad sample\n", "inline_truncated": true,
             "omitted_bytes": 10, "inline_omitted_bytes": 42, "capture_complete": true,
             "spill": { "path": ".deep-code/output/job.stdout", "capped": true } },
         "stderr": { "text": "failure output", "inline_truncated": false,
@@ -903,9 +903,10 @@ fn execution_summary_reads_nested_stream_state_and_reports_incomplete_capture() 
     let summary = summarize_tool_observation(&"bounded model text".into(), Some(&details));
     for fact in [
         "job_1: failed exit=2",
+        "38 | FAIL bad sample",
         "stdin: pipe closed",
         "stdout truncated",
-        "42 bytes omitted",
+        "42 bytes before tail",
         "file contains head only",
         "stderr capture failed: read failed",
         "stdout: normal output",
