@@ -1303,6 +1303,14 @@ pub fn unattended_denial_note(request: &ApprovalRequest) -> String {
     if request.authority == crate::execution_policy::ApprovalAuthority::HumanOnly {
         return UNATTENDED_NEEDS_HUMAN_DENIAL.to_string();
     }
+    if !request.network
+        && crate::execution_policy::shell_command_of(&request.tool_name, &request.arguments)
+            .is_some_and(|command| command.contains(['|', '>']))
+    {
+        return format!(
+            "{UNATTENDED_DENIAL} If you piped or redirected a test just to limit its output, submit the test command directly (for example, cargo test). Its own exit code, stdout and stderr are returned. Use grep_files or read_file on the reported log path. The direct command is evaluated under the same approval policy."
+        );
+    }
     UNATTENDED_DENIAL.to_string()
 }
 

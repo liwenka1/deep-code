@@ -1039,12 +1039,12 @@ impl Tool for GrepFilesTool {
     /// against a contract that could not explain it.
     fn description(&self) -> &str {
         "Search UTF-8 workspace files with a regex. Returns structured matches with file, line \
-         number, and context. NOT searched and NOT counted anywhere: hidden files, and anything \
+         number, and context. Directory walks skip without counting hidden files and anything \
          excluded by .gitignore/.ignore, .git/info/exclude, the global core.excludesFile, or a \
          .ignore file in any parent directory above the workspace (the git-specific rules need a \
          .git and stop at the nearest repository root, so an ancestor's .gitignore does not \
-         apply inside a repo, and none of them apply outside one) — use the shell tool if you \
-         need those. Files refused individually are reported with their paths in \
+         apply inside a repo, and none of them apply outside one). Pass a known file as path, \
+         including a shell spill log, to search it directly. Files refused individually are reported with their paths in \
          skipped_oversized (over the size limit), skipped_binary (not UTF-8), skipped_symlinks \
          (refused by the workspace boundary), and skipped_unreadable (IO failure; a directory \
          that cannot be opened hides its whole subtree)."

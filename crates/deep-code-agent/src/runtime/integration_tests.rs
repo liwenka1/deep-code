@@ -6476,6 +6476,31 @@ fn the_unattended_denial_note_names_the_floor_it_hit() {
         crate::ApprovalAuthority::AutomaticAllowed,
     ));
     assert!(generic.contains("auto_allow"), "{generic}");
+
+    let mut piped = request("shell", crate::ApprovalAuthority::AutomaticAllowed);
+    piped.arguments = serde_json::json!({"command": "cargo test 2>&1 | tail -80"});
+    let policy = crate::execution_policy::ExecPolicy::default();
+    use crate::execution_policy::PolicyVerdict;
+    assert!(matches!(
+        policy.evaluate_tool("shell", &piped.arguments).verdict,
+        PolicyVerdict::NeedsApproval { .. }
+    ));
+    assert_eq!(
+        policy
+            .evaluate_tool("shell", &serde_json::json!({"command":"cargo test"}))
+            .verdict,
+        PolicyVerdict::Allow
+    );
+    let note = crate::unattended_denial_note(&piped);
+    assert!(
+        note.contains("cargo test") && note.contains("grep_files"),
+        "{note}"
+    );
+    piped.network = true;
+    assert!(!crate::unattended_denial_note(&piped).contains("submit the test command"));
+    piped.network = false;
+    piped.authority = crate::ApprovalAuthority::HumanOnly;
+    assert!(!crate::unattended_denial_note(&piped).contains("submit the test command"));
 }
 
 /// Scripted like [`ScriptedClient`], and keeps every request it was sent, as
