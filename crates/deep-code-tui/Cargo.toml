@@ -50,6 +50,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+axum = "0.8"
 async-stream = "0.3"
 async-trait = "0.1"
 tempfile = "3"

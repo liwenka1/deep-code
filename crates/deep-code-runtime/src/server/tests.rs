@@ -474,6 +474,7 @@ async fn second_concurrent_prompt_is_rejected_with_conflict() {
 /// approval flow end to end without a real model.
 struct ToolCallingClient {
     turns: StdMutex<u32>,
+    first_finish: &'static str,
 }
 
 #[async_trait::async_trait]
@@ -496,6 +497,7 @@ impl deep_code_agent::LlmClient for ToolCallingClient {
             *turns += 1;
             current
         };
+        let first_finish = self.first_finish;
         let stream = async_stream::try_stream! {
             if turn == 0 {
                 yield deep_code_agent::AgentEvent::ToolCallDelta {
@@ -514,16 +516,24 @@ impl deep_code_agent::LlmClient for ToolCallingClient {
                     text: "done".to_string(),
                 };
             }
-            yield deep_code_agent::AgentEvent::finish(if turn == 0 { "tool_calls" } else { "stop" });
+            yield deep_code_agent::AgentEvent::finish(if turn == 0 { first_finish } else { "stop" });
         };
         Ok(Box::pin(stream))
     }
 }
 
 fn tool_calling_state(autonomous_approvals: bool) -> AppState {
+    tool_calling_state_with_finish(autonomous_approvals, "tool_calls")
+}
+
+fn tool_calling_state_with_finish(
+    autonomous_approvals: bool,
+    first_finish: &'static str,
+) -> AppState {
     let runtime = deep_code_agent::AgentRuntime::new(
         ToolCallingClient {
             turns: StdMutex::new(0),
+            first_finish,
         },
         deep_code_agent::ToolRegistry::with_mock_tools(),
     );
@@ -642,4 +652,32 @@ async fn autonomous_mode_auto_denies_instead_of_hanging() {
         body.contains("event: turn.completed"),
         "expected auto-denied turn to complete, got: {body}"
     );
+}
+
+#[tokio::test]
+async fn prompt_sse_ends_with_incomplete_error_before_approval_or_execution() {
+    let addr = spawn_test_server(tool_calling_state_with_finish(false, "length")).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/prompt"))
+        .timeout(Duration::from_secs(5))
+        .json(&json!({"prompt":"write once"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let events = envelopes_from_sse(&response.text().await.unwrap());
+    let terminal = &events.last().unwrap().item;
+    assert_eq!(terminal.kind, "error");
+    assert_eq!(terminal.payload["kind"], "incomplete");
+    assert!(
+        terminal.payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("length")
+    );
+    assert!(events.iter().all(|e| !matches!(
+        e.item.kind.as_str(),
+        "turn.completed" | "approval.required" | "tool.started" | "tool.finished"
+    )));
 }

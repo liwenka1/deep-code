@@ -153,7 +153,7 @@ deepcode -p "..." --output-format stream-json    # NDJSON, same envelopes as the
 
 | field | type | notes |
 | --- | --- | --- |
-| `status` | string | `finished` / `cancelled` / `timeout` / `error` — the field to branch on |
+| `status` | string | `finished` / `incomplete` / `cancelled` / `timeout` / `error` — the field to branch on |
 | `result` | string | the answer; empty unless `status` is `finished` |
 | `reasoning` | string | the turn's reasoning text, empty when the model emitted none |
 | `error` | string (optional) | present exactly when `status` is not `finished` |

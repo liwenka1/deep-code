@@ -36,7 +36,7 @@ stdout into exactly one object to branch on:
 
 | field | type | notes |
 | --- | --- | --- |
-| `status` | string | `finished` / `cancelled` / `timeout` / `error` — branch on this |
+| `status` | string | `finished` / `incomplete` / `cancelled` / `timeout` / `error` — branch on this |
 | `result` | string | the answer; empty unless `status` is `finished` |
 | `reasoning` | string | the turn's reasoning text, empty when the model emitted none |
 | `error` | string (optional) | present exactly when `status` is not `finished` |

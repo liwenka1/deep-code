@@ -78,12 +78,16 @@ impl TurnHandle {
                 telemetry: None,
                 error: Some(message.clone()),
             }),
-            None => Some(TurnOutcome {
-                reason: FinishReason::Incomplete,
-                usage: None,
-                telemetry: None,
-                error: Some("turn event stream ended without a terminal event".into()),
-            }),
+            None => {
+                // No terminal event settled this handle. Close only its own turn.
+                self.cancel().await;
+                Some(TurnOutcome {
+                    reason: FinishReason::Incomplete,
+                    usage: None,
+                    telemetry: None,
+                    error: Some("turn event stream ended without a terminal event".into()),
+                })
+            }
             _ => None,
         };
         self.outcome = terminal;
@@ -110,11 +114,7 @@ impl TurnHandle {
 
 impl Drop for TurnHandle {
     fn drop(&mut self) {
-        if self
-            .outcome
-            .as_ref()
-            .is_some_and(|outcome| outcome.reason != FinishReason::Incomplete)
-        {
+        if self.outcome.is_some() {
             return;
         }
         self.cancel.cancel();

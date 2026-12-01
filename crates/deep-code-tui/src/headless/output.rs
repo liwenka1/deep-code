@@ -41,7 +41,7 @@ impl OutputFormat {
 /// the same totals without re-deriving them from deltas.
 #[derive(Debug, Serialize)]
 pub(crate) struct PrintReport {
-    /// `finished` | `cancelled` | `timeout` | `error`.
+    /// `finished` | `incomplete` | `cancelled` | `timeout` | `error`.
     pub status: &'static str,
     /// The turn's answer (empty unless `status == "finished"`).
     pub result: String,

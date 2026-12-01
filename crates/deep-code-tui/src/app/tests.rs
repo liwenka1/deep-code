@@ -6003,3 +6003,47 @@ fn context_listing_projects_inline_images_without_dumping_base64() {
     assert!(text.contains("inspect") && text.contains("then explain"));
     assert!(!text.contains("secret-pixels") && !text.contains("base64"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_model_reply_keeps_text_and_explains_the_finish_without_a_retry_draft() {
+    struct TruncatedClient;
+    #[async_trait::async_trait]
+    impl deep_code_agent::LlmClient for TruncatedClient {
+        fn provider_name(&self) -> &'static str {
+            "scripted"
+        }
+        fn model(&self) -> &str {
+            "scripted"
+        }
+        async fn stream_chat(
+            &self,
+            _: deep_code_agent::ChatRequest,
+        ) -> deep_code_agent::AgentResult<deep_code_agent::AgentEventStream> {
+            Ok(Box::pin(async_stream::try_stream! {
+                yield deep_code_agent::AgentEvent::TextDelta { text: "partial".into() };
+                yield deep_code_agent::AgentEvent::finish("length");
+            }))
+        }
+    }
+    let mut app = App::new();
+    app.runtime = Arc::new(AgentRuntime::new(
+        TruncatedClient,
+        deep_code_agent::ToolRegistry::new(),
+    ));
+    app.insert_str_at_cursor("test the fix");
+    app.submit();
+    settle_turn(&mut app).await;
+    let error = app.error.as_deref().unwrap();
+    assert!(error.contains("length"));
+    assert!(!error.contains(app.tr(TextId::RetryHint)));
+    assert!(
+        app.history
+            .iter()
+            .any(|c| matches!(c, HistoryCell::Assistant { text } if text == "partial"))
+    );
+    assert!(app.runtime.unsent_messages().await.is_empty());
+    app.insert_str_at_cursor("/retry");
+    app.submit();
+    wait_for_image_work(&mut app).await;
+    assert_eq!(app.status, app.tr(TextId::RetryMissing));
+}

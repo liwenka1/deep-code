@@ -155,7 +155,7 @@ deepcode -p "..." --output-format stream-json    # NDJSON 逐事件,与 serve �
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `status` | string | `finished` / `cancelled` / `timeout` / `error`——唯一该拿来分支的字段 |
+| `status` | string | `finished` / `incomplete` / `cancelled` / `timeout` / `error`——唯一该拿来分支的字段 |
 | `result` | string | 答案;`status` 不是 `finished` 时为空 |
 | `reasoning` | string | 本轮的思考文本,模型没输出时为空 |
 | `error` | string (optional) | 恰好当 `status` 不是 `finished` 时出现 |

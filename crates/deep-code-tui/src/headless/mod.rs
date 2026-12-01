@@ -547,8 +547,7 @@ async fn run_turn(
 }
 
 /// Map the drive status plus what *we* did (interrupt, timeout) to the
-/// report label and process exit code. `Incomplete` without either flag is a
-/// defect worth reporting loudly, not a silent zero.
+/// report label and process exit code.
 fn classify(
     status: &DriveStatus,
     interrupted: bool,
@@ -558,7 +557,7 @@ fn classify(
     match status {
         DriveStatus::Finished => ("finished", EXIT_OK, None),
         DriveStatus::Failed(message) => ("error", EXIT_FAILURE, Some(message.clone())),
-        DriveStatus::Cancelled | DriveStatus::Incomplete if timed_out => (
+        DriveStatus::Cancelled | DriveStatus::Incomplete(_) if timed_out => (
             "timeout",
             EXIT_TIMEOUT,
             Some(format!(
@@ -566,7 +565,7 @@ fn classify(
                 effective_headless_timeout_secs(args.timeout_secs)
             )),
         ),
-        DriveStatus::Cancelled | DriveStatus::Incomplete if interrupted => {
+        DriveStatus::Cancelled | DriveStatus::Incomplete(_) if interrupted => {
             ("cancelled", EXIT_INTERRUPT, Some("interrupted".to_string()))
         }
         DriveStatus::Cancelled => (
@@ -574,11 +573,7 @@ fn classify(
             EXIT_FAILURE,
             Some("the turn was cancelled".to_string()),
         ),
-        DriveStatus::Incomplete => (
-            "error",
-            EXIT_FAILURE,
-            Some("the event stream ended without a terminal event".to_string()),
-        ),
+        DriveStatus::Incomplete(reason) => ("incomplete", EXIT_FAILURE, Some(reason.clone())),
     }
 }
 

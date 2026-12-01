@@ -16,9 +16,8 @@ pub(crate) enum DriveStatus {
     Finished,
     Cancelled,
     Failed(String),
-    /// The event channel closed without a terminal event. Happens when a
-    /// runtime task exits unexpectedly.
-    Incomplete,
+    /// A model response or the turn event stream ended prematurely.
+    Incomplete(String),
 }
 
 #[derive(Debug)]
@@ -42,7 +41,7 @@ pub(crate) async fn drive_to_completion(
     on_event: &mut impl AsyncFnMut(&RuntimeEvent) -> std::io::Result<()>,
 ) -> DriveOutcome {
     let mut outcome = DriveOutcome {
-        status: DriveStatus::Incomplete,
+        status: DriveStatus::Incomplete("turn event stream ended without a terminal event".into()),
         reasoning: String::new(),
         usage: None,
         telemetry: None,
@@ -82,7 +81,9 @@ pub(crate) async fn drive_to_completion(
         outcome.status = match result.reason {
             FinishReason::Completed => DriveStatus::Finished,
             FinishReason::Cancelled => DriveStatus::Cancelled,
-            FinishReason::Incomplete => DriveStatus::Incomplete,
+            FinishReason::Incomplete => {
+                DriveStatus::Incomplete(result.error.clone().unwrap_or_default())
+            }
             FinishReason::StepLimit | FinishReason::Failed => {
                 DriveStatus::Failed(result.error.clone().unwrap_or_default())
             }

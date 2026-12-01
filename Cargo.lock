@@ -560,6 +560,7 @@ dependencies = [
  "arboard",
  "async-stream",
  "async-trait",
+ "axum",
  "base64",
  "crossterm",
  "deep-code-agent",
