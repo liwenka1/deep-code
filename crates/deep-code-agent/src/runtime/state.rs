@@ -128,7 +128,7 @@ pub(super) enum Steered {
 /// from the loop and `resume_after_batch` re-enters it fresh: a local counter
 /// began again from zero at every human answer, so the step cap was multiplied
 /// by the number of approvals in the turn. Keyed by
-/// turn for the same reason `threshold_compaction_tried` is: a superseded
+/// turn for the same reason `threshold_fold` is: a superseded
 /// loop can still be on its way out and must not spend the next turn's
 /// allowance.
 #[derive(Debug, Clone)]
@@ -199,14 +199,9 @@ pub(super) struct RuntimeState {
     /// that runs between turns may race it: a hand-run compaction did, and
     /// lost on the first poll every time a turn had been cancelled before it.
     pub(super) cancel: CancellationToken,
-    /// The turn a threshold compaction already ran (or failed) in. One per
-    /// turn: past the first, all that is left to archive is the previous
-    /// turn's tail, one entry per step, and each of those folds would cost a
-    /// summarizer round trip of its own. Keyed by the turn rather than a flag
-    /// `begin_turn` resets: a cancelled turn's loop can still be on its way
-    /// out of a fold when the next turn begins, and a flag it set then was
-    /// the next turn's one fold, spent.
-    pub(super) threshold_compaction_tried: Option<TurnId>,
+    /// One ordinary history fold per turn; after success we can also make room
+    /// for large tool batches accumulated during that turn.
+    pub(super) threshold_fold: Option<super::compaction_flow::ThresholdFold>,
     /// Storage pressure is independent of the token threshold: a turn that
     /// already tried a context fold may still need one after a large tool batch.
     pub(super) storage_compaction_tried: Option<TurnId>,

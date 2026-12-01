@@ -12,6 +12,15 @@ use crate::config::AgentConfig;
 use crate::runtime::TurnId;
 use crate::session_entry::{EntryKind, SessionEntry};
 
+/// In chronological order the first occurrence has the prompt's original
+/// position. Later occurrences are live copies retained across a tool fold.
+pub(super) fn retain_original_users(entries: &mut Vec<Arc<SessionEntry>>) {
+    let mut seen = HashSet::new();
+    entries.retain(|entry| {
+        !matches!(entry.kind, EntryKind::User { .. }) || seen.insert(entry.id.clone())
+    });
+}
+
 /// A saved workspace boundary identified by its conversation turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorePoint {
@@ -149,6 +158,7 @@ impl JsonSessionStore {
         }
         // Read newest to oldest, so if a turn has steering messages in
         // different segments the opening prompt supplies the final preview.
+        let mut counted_images = HashSet::new();
         let mut preview = |entries: &[Arc<SessionEntry>]| {
             for entry in entries.iter().rev().filter(|entry| entry.unsent.is_none()) {
                 let Some(round) = entry.turn_id.as_ref().and_then(|id| numbers.get(id)) else {
@@ -162,7 +172,9 @@ impl JsonSessionStore {
                         text.push('…');
                     }
                     round.prompt = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
-                    round.image_count += content.image_count();
+                    if content.has_images() && counted_images.insert(entry.id.clone()) {
+                        round.image_count += content.image_count();
+                    }
                 }
             }
         };
@@ -215,6 +227,7 @@ impl JsonSessionStore {
             )));
         }
         entries.reverse();
+        retain_original_users(&mut entries);
         Ok(entries)
     }
 

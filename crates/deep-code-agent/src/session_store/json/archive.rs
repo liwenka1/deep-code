@@ -315,6 +315,7 @@ impl JsonSessionStore {
             transcript.extend(segment.into_iter().filter(|entry| !has_archive(entry)));
         }
         transcript.extend_from_slice(&record.entries[summary + 1..]);
+        crate::session_store::restore::retain_original_users(&mut transcript);
         Ok(Some(transcript))
     }
 }

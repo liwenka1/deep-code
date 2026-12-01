@@ -6,7 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{
     CompactionPlan, HANDOVER_CUT_SHORT_NOTE, HANDOVER_SYSTEM_PROMPT, MAX_HANDOVER_SUMMARY_CHARS,
-    apply_compaction, handover_request, mechanical_summary, plan_compaction, should_compact,
+    apply_compaction, effective_compaction_threshold, handover_request, mechanical_summary,
+    plan_compaction, plan_tool_compaction, should_compact,
 };
 use crate::echo_client::EchoClient;
 use crate::event::AgentEvent;
@@ -53,9 +54,53 @@ pub(super) enum Trigger {
     /// request still fits the window, so the fold is optional: a failure skips
     /// it for the rest of the turn instead of writing the lossy kind.
     Threshold,
+    /// This turn already folded. Only a substantial new run of tool results
+    /// can justify a second handover.
+    GrowingTurn,
     /// The persisted record is approaching a JSON size or entry-count limit.
     /// Preserve room to save even when the summarizer is unavailable.
     StoragePressure,
+}
+
+impl Trigger {
+    fn plan(
+        self,
+        entries: &[Arc<SessionEntry>],
+        active: Option<&TurnId>,
+        threshold: u32,
+    ) -> Option<CompactionPlan> {
+        let task = active.or_else(|| {
+            entries
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.unsent.is_none() && matches!(entry.kind, EntryKind::User { .. })
+                })
+                .and_then(|entry| entry.turn_id.as_ref())
+        });
+        // Leave room between paid handovers. A low configured threshold can
+        // already be occupied by the prompt, previous handover and recent
+        // results, so even there require substantial fresh work on a repeat.
+        let min_tokens = match self {
+            // Storage can chunk the active turn. Only context pressure or
+            // an explicit user request should shorten its tool history.
+            Self::StoragePressure => return plan_compaction(entries, active),
+            Self::Threshold => (threshold / 4).max(1024),
+            Self::GrowingTurn => (threshold / 2).max(4096),
+            Self::Manual => 1024,
+        };
+        let tools = task.and_then(|turn| plan_tool_compaction(entries, turn, min_tokens));
+        match self {
+            Self::GrowingTurn => tools,
+            _ => tools.or_else(|| plan_compaction(entries, active)),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum ThresholdFold {
+    Applied(TurnId),
+    Skipped(TurnId),
 }
 
 /// One applied compaction.
@@ -96,14 +141,9 @@ struct Handover {
 
 impl AgentRuntime {
     /// Compact before a model step when either context tokens or the persisted
-    /// record approaches its limit. Each trigger gets at most one attempt per
-    /// turn; a storage fold also satisfies the context threshold attempt.
-    ///
-    /// Once per turn because a fold never reaches the turn's own entries (the
-    /// newest user message anchors the kept tail): after the first, all that
-    /// is left to archive is the previous turn's tail, one entry per step as
-    /// the window slides, and each of those folds was a summarizer round trip
-    /// of its own. A failed attempt counts too.
+    /// record approaches its limit. After a successful fold, more work in the
+    /// same turn can fill the window again. A failed handover waits for the
+    /// next turn; storage pressure has its own fallback.
     ///
     /// `cancel` is the turn's token: an Esc while the summarizer writes ends
     /// the turn with nothing folded.
@@ -121,16 +161,25 @@ impl AgentRuntime {
         };
         let trigger = {
             let state = self.state.lock().await;
-            if storage_pressure && state.storage_compaction_tried.as_ref() != Some(turn_id) {
-                Trigger::StoragePressure
-            } else if state.threshold_compaction_tried.as_ref() != Some(turn_id)
-                && should_compact(
-                    model,
-                    &state.session.wire_messages_for(Some(turn_id)),
-                    self.config.compaction_threshold,
-                )
+            if storage_pressure
+                && state.storage_compaction_tried.as_ref() != Some(turn_id)
+                && plan_compaction(state.session.entries(), Some(turn_id)).is_some()
             {
-                Trigger::Threshold
+                Trigger::StoragePressure
+            } else if matches!(&state.threshold_fold, Some(ThresholdFold::Skipped(id)) if id == turn_id)
+            {
+                return;
+            } else if should_compact(
+                model,
+                &state.session.wire_messages_for(Some(turn_id)),
+                self.config.compaction_threshold,
+            ) {
+                if matches!(&state.threshold_fold, Some(ThresholdFold::Applied(id)) if id == turn_id)
+                {
+                    Trigger::GrowingTurn
+                } else {
+                    Trigger::Threshold
+                }
             } else {
                 return;
             }
@@ -139,11 +188,19 @@ impl AgentRuntime {
             .compact_session(model, trigger, Some(tx), None, cancel)
             .await;
         let mut state = self.state.lock().await;
-        if trigger == Trigger::StoragePressure {
-            state.storage_compaction_tried = Some(turn_id.clone());
-        }
-        if !matches!(outcome, FoldOutcome::Nothing) {
-            state.threshold_compaction_tried = Some(turn_id.clone());
+        if state.current_turn_id.as_ref() == Some(turn_id) {
+            if trigger == Trigger::StoragePressure {
+                state.storage_compaction_tried = Some(turn_id.clone());
+            }
+            match outcome {
+                FoldOutcome::Applied(_) => {
+                    state.threshold_fold = Some(ThresholdFold::Applied(turn_id.clone()))
+                }
+                FoldOutcome::Failed(_) | FoldOutcome::Offline => {
+                    state.threshold_fold = Some(ThresholdFold::Skipped(turn_id.clone()))
+                }
+                FoldOutcome::Nothing | FoldOutcome::Cancelled => {}
+            }
         }
     }
 
@@ -216,7 +273,8 @@ impl AgentRuntime {
                 state.current_turn_id.clone(),
             )
         };
-        let Some(plan) = plan_compaction(&entries, active_turn.as_ref()) else {
+        let threshold = effective_compaction_threshold(model, self.config.compaction_threshold);
+        let Some(plan) = trigger.plan(&entries, active_turn.as_ref(), threshold) else {
             return FoldOutcome::Nothing;
         };
         // The offline backend answers every request with its setup hint, and
@@ -272,7 +330,8 @@ impl AgentRuntime {
             if matches_prefix(&current, &entries[..kept_from]) {
                 (current, plan, summary)
             } else if matches!(trigger, Trigger::StoragePressure) {
-                let Some(plan) = plan_compaction(&current, state.current_turn_id.as_ref()) else {
+                let Some(plan) = trigger.plan(&current, state.current_turn_id.as_ref(), threshold)
+                else {
                     return FoldOutcome::Nothing;
                 };
                 fallback_reason =

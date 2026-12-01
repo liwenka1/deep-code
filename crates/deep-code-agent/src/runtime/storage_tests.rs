@@ -26,6 +26,9 @@ async fn a_long_write_turn_restores_every_argument_and_completed_result() {
     scripts.push(ok_turn());
     let config = AgentConfig {
         model: DEEPSEEK_V4_PRO.into(),
+        // Exercise chunking of the live record itself. A context fold would
+        // move the 9 MB of arguments into archives before the index must split.
+        compaction_threshold: Some(u32::MAX),
         ..AgentConfig::builtin()
     };
     let runtime = AgentRuntime::with_new_session(

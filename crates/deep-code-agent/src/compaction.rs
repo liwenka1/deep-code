@@ -119,19 +119,25 @@ pub fn should_compact(model: &str, messages: &[Message], override_tokens: Option
     estimate_token_count(messages) >= threshold
 }
 
-/// Where a compaction cuts: `head..tail_start` is archived; the entries
-/// before `head` (the system prompt) and from `tail_start` on (the recent
-/// tail, extended back to the newest user entry) are kept verbatim. `carried`
-/// is the previous compaction's summary when the archived range opens with
-/// one — text a new summary has to absorb rather than forget.
+/// The archive stores `head..tail_start` in source order. The live conversation
+/// keeps the system prefix, the new handover, any user prompts pinned from that
+/// range, and the recent tail. A prior handover at the head feeds the next one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionPlan {
     head: usize,
     tail_start: usize,
+    preserve_users_of: Option<TurnId>,
     pub carried: Option<String>,
 }
 
 impl CompactionPlan {
+    fn keep_in_context(&self, entry: &SessionEntry) -> bool {
+        entry.unsent.is_some()
+            || (self.preserve_users_of.is_some()
+                && entry.turn_id == self.preserve_users_of
+                && matches!(entry.kind, EntryKind::User { .. }))
+    }
+
     /// Index of the first entry the plan keeps after the archived range:
     /// the prefix contains the leading system entry and the range to archive.
     #[must_use]
@@ -139,14 +145,13 @@ impl CompactionPlan {
         self.tail_start
     }
 
-    /// The entries this plan removes.
+    /// The original entries to save in the archive.
     #[must_use]
     pub fn archived<'a>(&self, entries: &'a [Arc<SessionEntry>]) -> &'a [Arc<SessionEntry>] {
         &entries[self.head..self.tail_start]
     }
 
-    /// The archived entries that are new since the previous compaction — the
-    /// range without the carried summary at its head.
+    /// Source material for the handover, excluding the carried summary.
     #[must_use]
     pub fn fresh<'a>(&self, entries: &'a [Arc<SessionEntry>]) -> &'a [Arc<SessionEntry>] {
         let archived = self.archived(entries);
@@ -182,44 +187,63 @@ pub(crate) fn plan_compaction(
     let (mut tail_start, _) = earlier.nth(RECENT_TAIL_ENTRIES - 1)?;
     // Keep the minimum history size expressed in visible entries.
     earlier.nth(1)?;
+    let last_user = visible.find(|(_, entry)| matches!(entry.kind, EntryKind::User { .. }));
+    if let Some((index, _)) = last_user {
+        tail_start = tail_start.min(index);
+    }
+    let task = active_turn.or_else(|| last_user.and_then(|(_, entry)| entry.turn_id.as_ref()));
+    plan_before(entries, tail_start, task)
+}
+
+/// Make room inside a tool-heavy turn. Keep its two latest batches (including
+/// their reasoning and every result). Earlier batches must account for a
+/// material part of the budget before we pay for another handover.
+pub(crate) fn plan_tool_compaction(
+    entries: &[Arc<SessionEntry>],
+    turn: &TurnId,
+    min_tokens: u32,
+) -> Option<CompactionPlan> {
+    let mut batches = entries.iter().enumerate().rev().filter(|(_, entry)| {
+        entry.turn_id.as_ref() == Some(turn)
+            && matches!(&entry.kind, EntryKind::Assistant { exchanges, .. }
+                if !exchanges.is_empty() && exchanges.iter().all(|exchange| exchange.result.is_some()))
+    });
+    let (tail_start, _) = batches.nth(1)?;
+    let mut tokens = 0u32;
+    for (_, batch) in batches {
+        tokens = tokens.saturating_add(estimate_token_count(&entry_wire_messages(batch)));
+        if tokens >= min_tokens {
+            return plan_before(entries, tail_start, Some(turn));
+        }
+    }
+    None
+}
+
+fn plan_before(
+    entries: &[Arc<SessionEntry>],
+    tail_start: usize,
+    preserve_users_of: Option<&TurnId>,
+) -> Option<CompactionPlan> {
     let head = usize::from(
         entries
             .first()
             .is_some_and(|entry| matches!(entry.kind, EntryKind::System { .. })),
     );
-    if let Some((last_user, _)) =
-        visible.find(|(_, entry)| matches!(entry.kind, EntryKind::User { .. }))
-    {
-        tail_start = tail_start.min(last_user);
-    }
-    if tail_start <= head {
-        return None;
-    }
-    let archived = &entries[head..tail_start];
-    // Nothing new to archive: the only entry in range is the compaction summary
-    // already produced by the last pass. Folding it just reproduces the same
-    // entry, but with `archived_count = 1` — and the caller (`maybe_compact`)
-    // treats any nonzero count as real work, so it rewrites the session, emits
-    // `CompactionApplied` and pushes a compaction cell into the transcript on
-    // EVERY step. Once a single turn's own tail exceeds the threshold (routine
-    // at a lowered `context.compaction_threshold`), that fires every model
-    // round while the context never actually shrinks. (A range that also holds
-    // fresh entries — `[C, user, …]` — is real progress and falls through.)
-    if archived
-        .iter()
-        .all(|entry| entry.unsent.is_some() || matches!(entry.kind, EntryKind::Compaction { .. }))
-    {
-        return None;
-    }
-    let carried = match &archived[0].kind {
+    let first = entries.get(head..tail_start)?.first()?;
+    let carried = match &first.kind {
         EntryKind::Compaction { summary, .. } => Some(summary.clone()),
         _ => None,
     };
-    Some(CompactionPlan {
+    let plan = CompactionPlan {
         head,
         tail_start,
+        preserve_users_of: preserve_users_of.cloned(),
         carried,
-    })
+    };
+    plan.fresh(entries)
+        .iter()
+        .any(|entry| !plan.keep_in_context(entry))
+        .then_some(plan)
 }
 
 /// The fold's summary when no model writes one: the carried text, capped,
@@ -265,9 +289,13 @@ pub fn apply_compaction(
     let folded = plan
         .fresh(entries)
         .iter()
-        .filter(|entry| entry.unsent.is_none())
+        .filter(|entry| !plan.keep_in_context(entry))
         .count();
-    let image_sources = archived_image_sources(plan.archived(entries));
+    let image_sources = archived_image_sources(
+        plan.archived(entries)
+            .iter()
+            .filter(|entry| !plan.keep_in_context(entry)),
+    );
     let mut compacted = SessionEntry::compaction(summary.clone(), folded);
     if let EntryKind::Compaction {
         image_sources: sources,
@@ -279,11 +307,12 @@ pub fn apply_compaction(
     let mut out = Vec::with_capacity(plan.head + 1 + entries.len() - plan.tail_start);
     out.extend_from_slice(&entries[..plan.head]);
     out.push(Arc::new(compacted));
-    // Drafts survive compaction for editing. Their content never enters a summary.
+    // Keep the actual user messages (including steering) at their original
+    // identities. The archive keeps the source order for transcript inspection.
     out.extend(
         plan.archived(entries)
             .iter()
-            .filter(|entry| entry.unsent.is_some())
+            .filter(|entry| plan.keep_in_context(entry))
             .cloned(),
     );
     out.extend_from_slice(&entries[plan.tail_start..]);
@@ -294,8 +323,8 @@ pub fn apply_compaction(
     }
 }
 
-fn archived_image_sources(
-    entries: &[Arc<SessionEntry>],
+fn archived_image_sources<'a>(
+    entries: impl Iterator<Item = &'a Arc<SessionEntry>>,
 ) -> Vec<crate::session_entry::CompactionImageSource> {
     use crate::message::Role;
     use crate::session_entry::CompactionImageSource;
@@ -306,9 +335,6 @@ fn archived_image_sources(
         }
     };
     for entry in entries {
-        if entry.unsent.is_some() {
-            continue;
-        }
         match &entry.kind {
             EntryKind::User { content } => {
                 for image in content.images() {

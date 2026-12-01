@@ -19,6 +19,9 @@ mod request_finish_tests;
 #[path = "storage_tests.rs"]
 mod storage_tests;
 
+#[path = "tool_compaction_tests.rs"]
+mod tool_compaction_tests;
+
 #[tokio::test]
 async fn the_final_session_update_reports_the_completed_save_failure() {
     use crate::session_store::{SessionId, SessionRecord, SessionStoreError};
@@ -7243,12 +7246,9 @@ async fn an_esc_during_a_threshold_compaction_folds_nothing() {
     assert_eq!(runtime.state.lock().await.session_cache_hit_tokens, 9);
 }
 
-/// A threshold fold runs at most once per turn. Past the first, all a fold
-/// could still archive is the previous turn's tail, one entry per step as the
-/// window slides — and each of those used to be a summarizer round trip of its
-/// own, before every model step of the turn.
+/// Small tool steps after an ordinary history fold do not each incur a new handover.
 #[tokio::test]
-async fn a_threshold_compaction_runs_at_most_once_per_turn() {
+async fn small_tool_batches_do_not_repeat_a_threshold_compaction() {
     struct StepClient {
         normal: Mutex<usize>,
     }
