@@ -348,8 +348,26 @@ impl AgentRuntime {
         let mut result = apply_compaction(&current, &plan, summary);
         let kept_from = plan.tail_start();
         let archived = plan.archived(&current);
+        let replacement = &mut result.entries[kept_from - archived.len()];
+        if matches!(trigger, Trigger::Threshold | Trigger::GrowingTurn)
+            && let Some((before, after)) = plan.nonshrinking_turn_handover(&current, replacement)
+        {
+            if cancel.is_cancelled() {
+                return FoldOutcome::Cancelled;
+            }
+            let reason = crate::tr_with(
+                self.ui_lang(),
+                crate::TextId::CompactionNoSpaceSaved,
+                &[
+                    ("before", &before.to_string()),
+                    ("after", &after.to_string()),
+                ],
+            );
+            self.announce_skipped_fold(tx, &reason);
+            return FoldOutcome::Failed(reason);
+        }
         let archive = if let Some(store) = self.persistence.as_ref().and_then(|p| p.store.clone()) {
-            let summary_entry = Arc::make_mut(&mut result.entries[kept_from - archived.len()]);
+            let summary_entry = Arc::make_mut(replacement);
             let (worker_store, summary_id) = (store.clone(), summary_entry.id.clone());
             let entries = archived
                 .iter()

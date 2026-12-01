@@ -184,6 +184,7 @@
   "CompactedNothing": "无需压缩 — 当前历史已经很短",
   "CompactionFallback": "模型没能写出交接摘要（{reason}），这次改为机械折叠——模型对之前内容的记忆会粗糙一些",
   "CompactionSkipped": "自动压缩没有完成（{reason}），这一轮先不压缩，历史保持原样",
+  "CompactionNoSpaceSaved": "待替换记录约 {before} 个 token，交接摘要约 {after} 个 token",
   "CompactionCutShort": "交接摘要写到长度上限被截断，后面的小节可能缺失",
   "CompactOffline": "离线模式没有模型可以写交接摘要，历史没有改动；用 /apikey 连上之后再压缩",
   "CompactFailed": "压缩没有完成：模型没能写出交接摘要（{reason}）。历史没有改动，可以再试一次",

@@ -184,6 +184,7 @@
   "CompactedNothing": "Nothing to compact — the history is already short",
   "CompactionFallback": "The model could not write the handover summary ({reason}); the history was folded mechanically instead — expect a rougher memory of what came before",
   "CompactionSkipped": "Automatic compaction did not complete ({reason}); the history stays as it was for this turn",
+  "CompactionNoSpaceSaved": "the handover needs an estimated {after} tokens to replace {before} tokens of history",
   "CompactionCutShort": "The handover summary was cut off at the length limit; its later sections may be missing",
   "CompactOffline": "Offline: there is no model to write the handover summary, so the history was left as it was; connect with /apikey and compact again",
   "CompactFailed": "Compaction did not complete: the model could not write the handover summary ({reason}). The history is unchanged; you can try again",

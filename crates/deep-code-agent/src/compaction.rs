@@ -1,5 +1,6 @@
 //! Basic transcript compaction for long DeepSeek sessions.
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 use crate::message::{Message, Role};
@@ -55,6 +56,10 @@ pub struct CompactionResult {
 /// too late and skewing the cost/usage display for DeepSeek's main audience.
 #[must_use]
 pub fn estimate_token_count(messages: &[Message]) -> u32 {
+    estimate_messages(messages)
+}
+
+fn estimate_messages(messages: impl IntoIterator<Item = impl Borrow<Message>>) -> u32 {
     let mut cjk = 0usize;
     let mut other = 0usize;
     let mut tally = |text: &str| {
@@ -68,6 +73,7 @@ pub fn estimate_token_count(messages: &[Message]) -> u32 {
     };
     let mut total_tokens = 0u32;
     for message in messages {
+        let message = message.borrow();
         for text in message.content.text_blocks() {
             tally(text);
         }
@@ -136,6 +142,30 @@ impl CompactionPlan {
             || (self.preserve_users_of.is_some()
                 && entry.turn_id == self.preserve_users_of
                 && matches!(entry.kind, EntryKind::User { .. }))
+    }
+
+    /// Compare only the part that changes. The pinned task and its images
+    /// already occupy the same space on both sides of an in-turn handover.
+    pub(crate) fn nonshrinking_turn_handover(
+        &self,
+        entries: &[Arc<SessionEntry>],
+        handover: &SessionEntry,
+    ) -> Option<(u32, u32)> {
+        let archived = self.archived(entries);
+        if !archived
+            .iter()
+            .any(|e| e.unsent.is_none() && self.keep_in_context(e))
+        {
+            return None;
+        }
+        let before = estimate_messages(
+            archived
+                .iter()
+                .filter(|entry| !self.keep_in_context(entry))
+                .flat_map(|entry| entry_wire_messages(entry)),
+        );
+        let after = estimate_token_count(&entry_wire_messages(handover));
+        (after >= before).then_some((before, after))
     }
 
     /// Index of the first entry the plan keeps after the archived range:

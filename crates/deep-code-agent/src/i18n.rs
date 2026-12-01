@@ -260,6 +260,7 @@ text_ids! {
     CompactedNothing,
     CompactionFallback,
     CompactionSkipped,
+    CompactionNoSpaceSaved,
     CompactionCutShort,
     CompactOffline,
     CompactFailed,

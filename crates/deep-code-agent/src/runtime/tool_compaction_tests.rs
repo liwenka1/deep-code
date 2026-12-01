@@ -7,6 +7,55 @@ const GOAL: &str = "Edit count.txt once, then inspect the sample windows.";
 const STEER: &str = "Keep the sample file unchanged.";
 const LAST_TOOL: usize = 12;
 
+#[tokio::test]
+async fn an_oversized_turn_handover_keeps_the_smaller_original_request() {
+    let mut tools = ToolRegistry::default();
+    tools.register(AutoEchoTool).unwrap();
+    let args = serde_json::json!({"message": "x".repeat(5000)}).to_string();
+    let mut scripts = Vec::new();
+    for step in 1..=3 {
+        scripts.push(vec![
+            AgentEvent::ToolCallDelta {
+                delta: tool_call_delta(&format!("c{step}"), AutoEchoTool::NAME, &args),
+            },
+            AgentEvent::finish("tool_calls"),
+        ]);
+    }
+    scripts.push(handover_reply(&"摘要".repeat(6000)));
+    scripts.push(ok_turn());
+    let runtime = AgentRuntime::with_config(
+        ScriptedClient::new(scripts),
+        tools,
+        AgentConfig {
+            compaction_threshold: Some(5000),
+            ..AgentConfig::builtin()
+        },
+    );
+    let events = drain(&mut runtime.submit_user(GOAL).await).await;
+    assert!(matches!(
+        events.last(),
+        Some(RuntimeEvent::TurnFinished { .. })
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::Warning { message } if message.contains("token")))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::CompactionApplied { .. }))
+    );
+    let history = runtime.session_messages().await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|m| m.role == crate::Role::Tool)
+            .count(),
+        3
+    );
+}
+
 struct WindowClient {
     requests: Arc<Mutex<Vec<Vec<Message>>>>,
     started: Arc<Notify>,
