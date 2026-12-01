@@ -7142,10 +7142,11 @@ async fn an_esc_during_a_threshold_compaction_folds_nothing() {
                 };
                 return Ok(Box::pin(stream));
             }
-            self.started.notify_one();
+            let started = self.started.clone();
             let stream = try_stream! {
+                yield AgentEvent::Usage {usage: Usage {prompt_cache_hit_tokens: Some(9), ..Usage::default()}};
+                started.notify_one();
                 std::future::pending::<()>().await;
-                yield AgentEvent::finish("stop");
             };
             Ok(Box::pin(stream))
         }
@@ -7214,6 +7215,7 @@ async fn an_esc_during_a_threshold_compaction_folds_nothing() {
             .any(|message| message.content.text().contains("会话摘要")),
         "{wire:?}"
     );
+    assert_eq!(runtime.state.lock().await.session_cache_hit_tokens, 9);
 }
 
 /// A threshold fold runs at most once per turn. Past the first, all a fold
@@ -7431,42 +7433,71 @@ async fn a_failed_threshold_compaction_is_skipped_for_the_turn() {
     );
 }
 
-/// A summary that used the whole output allowance is one the provider stopped,
-/// not one the model finished: it is kept, and says so.
 #[tokio::test]
-async fn a_summary_that_hits_the_token_cap_is_marked_cut_short() {
-    let (client, _handovers) = HandoverClient::new(|_| {
-        Ok(vec![
-            AgentEvent::TextDelta {
-                text: "# handover\n## 已完成 / Done so far\n- a lot".to_string(),
-            },
-            AgentEvent::finish("length"),
-            AgentEvent::Usage {
-                usage: crate::model::Usage {
-                    completion_tokens: Some(12_000),
-                    ..Default::default()
+async fn summary_finish_reason_decides_whether_to_keep_mark_or_discard_the_text() {
+    for (reason, completion_tokens) in [
+        ("length", None),
+        ("stop", Some(12_000)),
+        ("content_filter", Some(3)),
+        ("insufficient_system_resource", None),
+        ("aborted", None),
+        ("unknown_reason", None),
+    ] {
+        let (client, _) = HandoverClient::new(move |_| {
+            let mut events = vec![
+                AgentEvent::TextDelta {
+                    text: "# handover".into(),
                 },
-            },
-        ])
-    });
-    let runtime = AgentRuntime::with_config(
-        client,
-        ToolRegistry::default(),
-        crate::config::AgentConfig::builtin(),
-    );
-    for index in 0..6 {
-        let mut rx = runtime.submit_user(format!("prompt {index}")).await;
-        drain(&mut rx).await;
+                AgentEvent::finish(reason),
+            ];
+            if let Some(tokens) = completion_tokens {
+                let usage = AgentEvent::Usage {
+                    usage: Usage {
+                        completion_tokens: Some(tokens),
+                        prompt_cache_hit_tokens: Some(7),
+                        ..Usage::default()
+                    },
+                };
+                events.extend([usage.clone(), usage]);
+            }
+            Ok(events)
+        });
+        let runtime =
+            AgentRuntime::with_config(client, ToolRegistry::default(), AgentConfig::builtin());
+        for index in 0..6 {
+            let mut rx = runtime.submit_user(format!("prompt {index}")).await;
+            drain(&mut rx).await;
+        }
+        let before = runtime.session_messages().await;
+        let outcome = compact(&runtime, None).await;
+        match reason {
+            "length" => {
+                let report = folded(outcome);
+                assert!(report.cut_short);
+                assert!(report.summary.starts_with("# handover"));
+                assert!(
+                    report
+                        .summary
+                        .ends_with(crate::compaction::HANDOVER_CUT_SHORT_NOTE)
+                );
+            }
+            "stop" => {
+                let report = folded(outcome);
+                assert!(!report.cut_short);
+                assert_eq!(report.summary, "# handover");
+            }
+            _ => {
+                assert!(
+                    matches!(outcome, CompactNowOutcome::Failed(message) if message.contains(reason))
+                );
+                assert_eq!(runtime.session_messages().await, before);
+            }
+        }
+        assert_eq!(
+            runtime.state.lock().await.session_cache_hit_tokens,
+            if completion_tokens.is_some() { 7 } else { 0 }
+        );
     }
-    let report = folded(compact(&runtime, None).await);
-    assert!(report.cut_short, "{report:?}");
-    assert!(
-        report
-            .summary
-            .ends_with(crate::compaction::HANDOVER_CUT_SHORT_NOTE),
-        "{}",
-        report.summary
-    );
 }
 
 /// A turn that lands while `/compact` writes its summary is kept: the plan's

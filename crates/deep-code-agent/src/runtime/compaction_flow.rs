@@ -14,6 +14,7 @@ use crate::message::Message;
 use crate::model::ChatRequest;
 use crate::reasoning::ReasoningEffortSetting;
 use crate::runtime::event::{RuntimeEvent, TurnId, emit};
+use crate::runtime::streaming::GuardedStream;
 use crate::runtime::{AgentRuntime, CompactNowOutcome, CompactionReport};
 use crate::session_entry::{EntryKind, SessionEntry};
 use crate::text_util::truncate_chars;
@@ -457,61 +458,49 @@ impl AgentRuntime {
         );
         request.max_tokens = Some(HANDOVER_MAX_TOKENS);
         request = request.with_reasoning_effort(ReasoningEffortSetting::Low.as_setting());
-        tokio::select! {
+        // Keep the opened request outside the cancellable future so even an
+        // Esc or deadline after a usage frame settles that request's bill.
+        let mut stream = None;
+        let summarize = async {
+            let opened = self
+                .open_stream(request)
+                .await
+                .map_err(|error| error.to_string())?;
+            Self::collect_handover(stream.insert(opened)).await
+        };
+        let outcome = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(HandoverError::Cancelled),
-            outcome = tokio::time::timeout(HANDOVER_DEADLINE, self.collect_handover(request, owner)) => {
+            outcome = tokio::time::timeout(HANDOVER_DEADLINE, summarize) => {
                 outcome
                     .unwrap_or_else(|_| {
                         Err(format!("no reply within {}s", HANDOVER_DEADLINE.as_secs()))
                     })
                     .map_err(HandoverError::Failed)
             }
+        };
+        if let Some(usage) = stream.as_mut().and_then(GuardedStream::take_usage) {
+            self.accumulate_request_usage(owner, model, &usage).await;
         }
+        outcome
     }
 
-    /// Run the summarizer request to completion and return its text, trimmed
-    /// and capped at [`MAX_HANDOVER_SUMMARY_CHARS`]; billed to the session like
-    /// any other request on the key. Opened with the turn requests' retry and
-    /// guards (`open_stream`), so a transient 429 or 503 is retried rather
-    /// than costing the fold.
-    async fn collect_handover(
-        &self,
-        request: ChatRequest,
-        owner: Option<&TurnId>,
-    ) -> Result<Handover, String> {
-        let mut stream = self
-            .open_stream(request)
-            .await
-            .map_err(|error| error.to_string())?;
+    /// Only a normal stop or an explicitly length-limited summary can be folded.
+    /// Drain the transport to include trailing usage and detect conflicting frames.
+    async fn collect_handover(stream: &mut GuardedStream) -> Result<Handover, String> {
         let mut text = String::new();
-        let mut failure = None;
         while let Some(event) = stream.next().await {
-            match event {
-                Ok(AgentEvent::TextDelta { text: delta }) => text.push_str(&delta),
-                Ok(AgentEvent::Error { message }) => {
-                    failure = Some(message);
-                    break;
-                }
-                Err(error) => {
-                    failure = Some(error.to_string());
-                    break;
-                }
-                Ok(_) => {}
+            match event.map_err(|error| error.to_string())? {
+                AgentEvent::TextDelta { text: delta } => text.push_str(&delta),
+                AgentEvent::Error { message } => return Err(message),
+                _ => {}
             }
         }
-        let usage = stream.take_usage();
-        if let Some(usage) = &usage {
-            self.accumulate_request_usage(owner, &stream.prepared_request().model, usage)
-                .await;
-        }
-        if let Some(message) = failure {
-            return Err(message);
-        }
-        stream.finish_reason()?;
-        let hit_token_cap = usage
-            .and_then(|usage| usage.completion_tokens)
-            .is_some_and(|tokens| tokens >= HANDOVER_MAX_TOKENS);
+        let hit_token_cap = match stream.finish_reason()? {
+            "stop" => false,
+            "length" => true,
+            reason => return Err(format!("summary ended with finish_reason={reason}")),
+        };
         let text = text.trim();
         if text.is_empty() {
             return Err("empty reply".to_string());
