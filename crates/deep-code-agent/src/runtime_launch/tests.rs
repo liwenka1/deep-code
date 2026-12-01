@@ -1,6 +1,38 @@
 use super::*;
 use crate::tool::MockEchoTool;
 
+#[test]
+fn reconfiguring_a_persisted_snapshot_requires_its_store_to_reopen() {
+    let workspace = tempfile::tempdir().unwrap();
+    let ws = crate::paths::canonicalize(workspace.path()).unwrap();
+    let config = AgentConfig::builtin();
+    let snapshot = {
+        // Finish the actor and release its directory handles before simulating
+        // a store that can no longer be opened at the same workspace path.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let original = launch_runtime(&config, ws.clone(), None).unwrap();
+            assert!(original.session_id.is_some());
+            let snapshot = original.handle.live_snapshot().await.unwrap();
+            original.shutdown().await;
+            snapshot
+        })
+    };
+    let sessions = ws.join(".deep-code/sessions");
+    std::fs::rename(&sessions, ws.join("saved-sessions")).unwrap();
+    std::fs::write(&sessions, "unavailable").unwrap();
+    let expected = JsonSessionStore::for_pinned_workspace(&ws)
+        .unwrap_err()
+        .to_string();
+    let Err(error) = prepare_runtime_reconfiguration(&config, ws.into(), snapshot) else {
+        panic!("a persisted snapshot must not become an in-memory session");
+    };
+    assert_eq!(error.to_string(), expected);
+}
+
 #[tokio::test]
 async fn preparing_a_live_reconfiguration_does_not_write_the_session_file() {
     let workspace = tempfile::tempdir().unwrap();
@@ -53,7 +85,7 @@ async fn preparing_and_discarding_a_resume_does_not_wait_for_or_write_the_store(
     // leaving the suite waiting forever on its own held store lock.
     let writer = std::thread::spawn(move || {
         let _ = released.recv_timeout(std::time::Duration::from_secs(5));
-        lock.unlock().unwrap();
+        drop(lock);
     });
 
     let started = std::time::Instant::now();

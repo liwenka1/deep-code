@@ -258,7 +258,7 @@ impl WriterLock {
             file.lock().unwrap();
             started.send(()).unwrap();
             let _ = wait.recv_timeout(Duration::from_secs(5));
-            file.unlock().unwrap();
+            drop(file);
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         Self {

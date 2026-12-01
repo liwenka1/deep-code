@@ -120,55 +120,32 @@ async fn failed_reconfiguration_retains_the_live_runtime() {
     app.shutdown_current_runtime();
 }
 
-#[test]
-fn unavailable_store_keeps_the_existing_persisted_runtime() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_store_keeps_the_existing_persisted_runtime() {
     let (_workspace, mut app) = test_app();
     let old_runtime = Arc::clone(&app.runtime);
     let id = app
         .session_id
         .clone()
         .expect("fixture must start persisted");
-    let state_dir = app.workspace.join(".deep-code");
-
-    #[cfg(not(windows))]
-    let previous_state = {
-        let previous = app.workspace.join("previous-state");
-        std::fs::rename(&state_dir, &previous).unwrap();
-        std::fs::write(&state_dir, "unavailable").unwrap();
-        previous
-    };
-    #[cfg(windows)]
-    let state_lock = {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-
-        // Windows protects the live store's open directory from renames.
-        // Block new opens of its parent while the live runtime holds the store.
-        std::fs::File::options()
-            .read(true)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(&state_dir)
-            .unwrap()
-    };
-
-    let store_error = JsonSessionStore::for_pinned_workspace(&app.workspace)
-        .unwrap_err()
-        .to_string();
-    let Err(error) = app.relaunch_runtime() else {
+    let unavailable = tempfile::tempdir().unwrap();
+    let workspace = deep_code_agent::canonicalize(unavailable.path()).unwrap();
+    std::fs::write(workspace.join(".deep-code"), "unavailable").unwrap();
+    let store_error = JsonSessionStore::for_pinned_workspace(&workspace).unwrap_err();
+    let expected = store_error.to_string();
+    let Err(error) = app.relaunch_runtime_with(|_, _, _| Err(std::io::Error::other(store_error)))
+    else {
         panic!("expected reconfiguration to report the unavailable store");
     };
-    assert_eq!(error, store_error);
+    assert_eq!(error, expected);
     assert!(Arc::ptr_eq(&old_runtime, &app.runtime));
     assert_eq!(app.session_id.as_deref(), Some(id.as_str()));
-
-    #[cfg(not(windows))]
-    {
-        std::fs::remove_file(&state_dir).unwrap();
-        std::fs::rename(previous_state, state_dir).unwrap();
-    }
-    #[cfg(windows)]
-    drop(state_lock);
+    assert!(app.subagent_shutdown.is_some());
+    assert!(app.job_store.is_some());
+    assert!(app.runtime.flush_session().await.is_none());
+    app.relaunch_runtime().unwrap();
+    assert!(!Arc::ptr_eq(&old_runtime, &app.runtime));
+    assert_eq!(app.session_id.as_deref(), Some(id.as_str()));
     app.shutdown_current_runtime();
 }
 
@@ -241,7 +218,7 @@ fn hold_store_writer(app: &App) -> (mpsc::Sender<()>, std::thread::JoinHandle<()
         file.lock().unwrap();
         started.send(()).unwrap();
         let _ = wait.recv_timeout(Duration::from_secs(5));
-        file.unlock().unwrap();
+        drop(file);
     });
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
     (release, worker)

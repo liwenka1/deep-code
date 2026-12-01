@@ -351,6 +351,17 @@ impl App {
 
     /// Prepare the replacement from live memory before retiring the old runtime.
     pub(crate) fn relaunch_runtime(&mut self) -> Result<LoadedAgentConfig, String> {
+        self.relaunch_runtime_with(deep_code_agent::prepare_runtime_reconfiguration)
+    }
+
+    fn relaunch_runtime_with(
+        &mut self,
+        prepare: impl FnOnce(
+            &deep_code_agent::AgentConfig,
+            deep_code_agent::WorkspaceRoots,
+            deep_code_agent::LiveSessionSnapshot,
+        ) -> std::io::Result<LaunchedRuntime>,
+    ) -> Result<LoadedAgentConfig, String> {
         if self.runtime_busy() {
             return Err(self.busy_status(TextId::BusyRelaunchConfig));
         }
@@ -365,7 +376,7 @@ impl App {
                 .live_snapshot()
                 .await
                 .map_err(|error| error.to_string())?;
-            let launched = deep_code_agent::prepare_runtime_reconfiguration(
+            let launched = prepare(
                 agent_config,
                 deep_code_agent::WorkspaceRoots::new(
                     self.workspace.clone(),
