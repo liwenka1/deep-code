@@ -42,6 +42,7 @@ impl OutputFormat {
 #[derive(Debug, Serialize)]
 pub(crate) struct PrintReport {
     /// `finished` | `incomplete` | `cancelled` | `timeout` | `error`.
+    pub task: deep_code_agent::TaskEvidence,
     pub status: &'static str,
     /// The turn's answer (empty unless `status == "finished"`).
     pub result: String,
@@ -196,6 +197,7 @@ mod tests {
     fn report_serializes_contract_fields_and_omits_absent_ones() {
         let report = PrintReport {
             status: "finished",
+            task: Default::default(),
             result: "answer".to_string(),
             reasoning: String::new(),
             error: None,

@@ -68,7 +68,7 @@ fn yolo_ambient_network(
     plan
 }
 
-pub(super) const CANCELLED_TOOL_RESULT: &str =
+pub(crate) const CANCELLED_TOOL_RESULT: &str =
     "用户取消了本轮，该工具调用未执行 (cancelled by user)";
 
 /// How a tool-call batch ended: every call has a recorded result, the batch

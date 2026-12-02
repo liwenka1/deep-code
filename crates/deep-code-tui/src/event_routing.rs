@@ -303,6 +303,18 @@ impl App {
                     self.tr_with(TextId::SystemWarning, &[("message", &message)]),
                 ));
             }
+            RuntimeEvent::TaskEvidence { evidence, .. } => {
+                if !evidence.commands.is_empty()
+                    || !evidence.edits.is_empty()
+                    || !evidence.unknown_calls.is_empty()
+                {
+                    self.flush_active_turn();
+                    self.history
+                        .push(HistoryCell::system(crate::handoff::render(
+                            &evidence, self.lang, false,
+                        )));
+                }
+            }
             RuntimeEvent::TurnFinished { telemetry, .. } => {
                 if self
                     .streaming_since

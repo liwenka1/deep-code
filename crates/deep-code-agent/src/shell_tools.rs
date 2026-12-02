@@ -1,4 +1,5 @@
 mod jobs;
+pub(crate) use jobs::is_diagnostic;
 
 use std::process::Stdio;
 use std::sync::Arc;

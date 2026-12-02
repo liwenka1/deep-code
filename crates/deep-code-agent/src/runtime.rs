@@ -18,6 +18,7 @@ pub use approval_flow::{is_network_tool, session_consent_recordable};
 mod checkpoints;
 mod compaction_flow;
 mod diagnostics;
+pub(crate) use tool_result::CANCELLED_TOOL_RESULT;
 mod event;
 mod failure_class;
 mod persistence;
@@ -974,6 +975,11 @@ impl AgentRuntime {
 
     /// Snapshot the current wire-derived message history. Mostly for
     /// tests/debugging.
+    pub async fn task_evidence(&self) -> crate::TaskEvidence {
+        let entries = self.state.lock().await.session.entries().to_vec();
+        crate::TaskEvidence::from_entries(&entries)
+    }
+
     pub async fn session_messages(&self) -> Vec<Message> {
         let state = self.state.lock().await;
         state

@@ -1,0 +1,319 @@
+//! A bounded, session-wide view of recorded requests and tool observations.
+//! Assistant prose (including its task list) never supplies execution facts.
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::session_entry::{EntryKind, SessionEntry, ToolExchange};
+use crate::text_util::truncate_chars;
+use crate::{ToolResultStatus, TurnId};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEvidence {
+    /// First request followed by recent user messages, including steering.
+    pub requests: Vec<String>,
+    /// File operations for which a built-in editing tool recorded a write.
+    pub edits: Vec<EditEvidence>,
+    /// Recent command attempts, in launch order. Polling updates an existing job.
+    pub commands: Vec<CommandEvidence>,
+    pub unknown_calls: Vec<CallSource>,
+    /// Older evidence was unavailable or the bounded view elided some entries.
+    pub limited: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSource {
+    pub entry_id: String,
+    pub call_id: String,
+    pub turn_id: Option<TurnId>,
+    pub tool: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditEvidence {
+    pub path: String,
+    pub source: CallSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandEvidence {
+    pub command: String,
+    pub cwd: String,
+    /// Recognized standalone test/build/lint invocation. The command itself is its scope.
+    pub check: bool,
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub job_id: Option<String>,
+    pub diagnostic: Option<String>,
+    pub logs: Vec<String>,
+    pub later_edit: bool,
+    pub source: CallSource,
+}
+
+impl TaskEvidence {
+    #[must_use]
+    pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a Arc<SessionEntry>>) -> Self {
+        let mut evidence = Self::default();
+        for entry in entries {
+            if entry.unsent.is_some() {
+                continue;
+            }
+            match &entry.kind {
+                EntryKind::User { content } => {
+                    if evidence.requests.len() == 8 {
+                        evidence.requests.remove(1);
+                        evidence.limited = true;
+                    }
+                    let request = content.summary_text();
+                    evidence.limited |= request.chars().count() > 1000;
+                    evidence.requests.push(truncate_chars(&request, 1000));
+                }
+                EntryKind::Assistant { exchanges, .. } => {
+                    for exchange in exchanges {
+                        evidence.observe(entry, exchange);
+                    }
+                }
+                EntryKind::Compaction { .. } => evidence.limited = true,
+                EntryKind::System { .. } => {}
+            }
+        }
+        evidence
+    }
+
+    fn observe(&mut self, entry: &SessionEntry, exchange: &ToolExchange) {
+        let tool = exchange.call.function.name.as_str();
+        let source = || CallSource {
+            entry_id: entry.id.clone(),
+            call_id: exchange.call.id.clone(),
+            turn_id: entry.turn_id.clone(),
+            tool: tool.to_owned(),
+        };
+        let result = exchange.result.as_ref();
+        if result.is_none() {
+            push_recent(&mut self.unknown_calls, source(), &mut self.limited);
+        }
+        let details = result
+            .and_then(|r| r.details.as_ref())
+            .unwrap_or(&Value::Null);
+        if matches!(tool, "write_file" | "apply_patch")
+            && result.is_some_and(|r| r.status == ToolResultStatus::Success)
+        {
+            let args: Value =
+                serde_json::from_str(&exchange.call.function.arguments).unwrap_or_default();
+            if let Some(path) = details["edit"]["path"].as_str().or(args["path"].as_str()) {
+                for cmd in &mut self.commands {
+                    cmd.later_edit = true;
+                }
+                push_recent(
+                    &mut self.edits,
+                    EditEvidence {
+                        path: path.into(),
+                        source: source(),
+                    },
+                    &mut self.limited,
+                );
+            }
+        }
+        if !matches!(tool, "shell" | "job") {
+            return;
+        }
+        let args: Value =
+            serde_json::from_str(&exchange.call.function.arguments).unwrap_or_default();
+        let started = tool == "shell" || args["action"] == "start";
+        let Some(command) = details["command"]
+            .as_str()
+            .or_else(|| started.then(|| args["command"].as_str()).flatten())
+        else {
+            return;
+        };
+        let job_id = details["job_id"].as_str();
+        let status = details["status"].as_str().unwrap_or_else(|| match result {
+            None => "unknown",
+            Some(r) if r.content.text() == crate::runtime::CANCELLED_TOOL_RESULT => {
+                "cancelled_before_start"
+            }
+            Some(r) if r.status == ToolResultStatus::Denied => "denied",
+            _ => "unknown",
+        });
+        let mut observed = CommandEvidence {
+            command: truncate_chars(command, 1024),
+            cwd: details["cwd"]
+                .as_str()
+                .or(args["cwd"].as_str())
+                .unwrap_or(".")
+                .to_owned(),
+            check: standalone_check(command),
+            status: status.into(),
+            exit_code: details["exit_code"].as_i64(),
+            job_id: job_id.map(str::to_owned),
+            diagnostic: failure_excerpt(details).or_else(|| {
+                result
+                    .filter(|r| r.status != ToolResultStatus::Success)
+                    .map(|r| truncate_chars(&r.content.text(), 300))
+            }),
+            logs: ["stdout", "stderr"]
+                .iter()
+                .filter_map(|key| details[key]["spill"]["path"].as_str().map(str::to_owned))
+                .collect(),
+            later_edit: false,
+            source: source(),
+        };
+        if !started
+            && let Some(existing) = self
+                .commands
+                .iter_mut()
+                .find(|cmd| cmd.job_id.is_some() && cmd.job_id.as_deref() == job_id)
+        {
+            observed.later_edit = existing.later_edit;
+            *existing = observed;
+        } else {
+            push_recent(&mut self.commands, observed, &mut self.limited);
+        }
+    }
+
+    pub fn latest_check(&self) -> Option<&CommandEvidence> {
+        self.commands.iter().rev().find(|command| command.check)
+    }
+}
+
+fn push_recent<T>(list: &mut Vec<T>, item: T, limited: &mut bool) {
+    if list.len() == 32 {
+        list.remove(0);
+        *limited = true;
+    }
+    list.push(item);
+}
+
+pub(crate) fn standalone_check(command: &str) -> bool {
+    let Some(steps) = crate::execution_policy::parse_unattended(command) else {
+        return false;
+    };
+    let [step] = steps.as_slice() else {
+        return false;
+    };
+    let words: Vec<_> = step.argv.iter().map(String::as_str).collect();
+    matches!(
+        words.as_slice(),
+        ["cargo", "test" | "check" | "clippy" | "build", ..]
+            | ["npm" | "pnpm" | "yarn", "test", ..]
+            | ["npm" | "pnpm", "run", "test" | "lint" | "build", ..]
+            | ["go", "test" | "vet", ..]
+            | ["node", "--test", ..]
+            | ["pytest", ..]
+            | ["python" | "python3", "-m", "unittest" | "pytest", ..]
+            | ["bash", "scripts/preflight.sh"]
+    )
+}
+
+fn failure_excerpt(details: &Value) -> Option<String> {
+    if details["status"] != "failed" {
+        return None;
+    }
+    let streams = [&details["stderr"], &details["stdout"]];
+    let excerpt = streams
+        .iter()
+        .find_map(|s| s["diagnostic_lines"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            streams
+                .iter()
+                .filter_map(|s| s["text"].as_str())
+                .flat_map(str::lines)
+                .find(|line| {
+                    crate::shell_tools::is_diagnostic(line)
+                        || line.starts_with("✖ ")
+                        || line.starts_with("not ok ")
+                })
+        })
+        .or_else(|| {
+            streams
+                .iter()
+                .filter_map(|s| s["text"].as_str())
+                .find_map(|s| s.lines().rev().find(|l| !l.trim().is_empty()))
+        })?;
+    Some(truncate_chars(excerpt.trim(), 400))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_entry::ExchangeResult;
+    use serde_json::json;
+    fn call(id: &str, name: &str, args: Value, details: Option<Value>) -> Arc<SessionEntry> {
+        let call = serde_json::from_value(json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})).unwrap();
+        let result = details.map(|details| ExchangeResult {
+            content: "Done".into(),
+            details: Some(details),
+            status: ToolResultStatus::Success,
+            asked: false,
+        });
+        Arc::new(SessionEntry::assistant(
+            "Done",
+            None,
+            vec![ToolExchange { call, result }],
+        ))
+    }
+    fn run(id: &str, status: &str, code: i32) -> Arc<SessionEntry> {
+        call(
+            id,
+            "shell",
+            json!({"command":"npm test"}),
+            Some(
+                json!({"command":"npm test","cwd":"pkg","status":status,"exit_code":code,
+            "stderr":{"text":"failure details\nAssertionError: expected 0","spill":{"path":"err.log"}}}),
+            ),
+        )
+    }
+    #[test]
+    fn task_evidence_orders_check_attempts_and_preserves_their_scope_and_source() {
+        let red = run("red", "failed", 1);
+        let edit = call(
+            "edit",
+            "apply_patch",
+            json!({"path":"cli.js"}),
+            Some(json!({"edit":{"path":"cli.js"}})),
+        );
+        let unknown = call("lost", "write_file", json!({"path":"receipt.js"}), None);
+        let task = TaskEvidence::from_entries(&[red, edit, run("green", "completed", 0), unknown]);
+        assert_eq!(task.commands.len(), 2);
+        assert_eq!(task.commands[0].exit_code, Some(1));
+        assert_eq!(
+            task.commands[0].diagnostic.as_deref(),
+            Some("AssertionError: expected 0")
+        );
+        assert_eq!(task.commands[0].logs, ["err.log"]);
+        assert!(task.commands[0].later_edit);
+        let green = task.latest_check().unwrap();
+        assert_eq!(
+            (green.cwd.as_str(), green.status.as_str(), green.later_edit),
+            ("pkg", "completed", false)
+        );
+        assert_eq!(task.edits[0].path, "cli.js");
+        assert_eq!(task.unknown_calls[0].call_id, "lost");
+        assert!(!standalone_check("npm test | tail -10"));
+        assert!(standalone_check("cargo test -p api filtered_name"));
+    }
+
+    #[test]
+    fn task_evidence_job_polls_keep_launch_order_and_later_edits() {
+        let job = |id, action, state| {
+            call(
+                id,
+                "job",
+                json!({"action":action}),
+                Some(json!({"command":"npm test","cwd":".","job_id":"one","status":state})),
+            )
+        };
+        let task = TaskEvidence::from_entries(&[
+            job("start", "start", "running"),
+            call("edit", "write_file", json!({"path":"a"}), Some(Value::Null)),
+            run("other", "completed", 0),
+            job("poll", "status", "timed_out"),
+        ]);
+        assert_eq!(task.commands.len(), 2);
+        assert!(task.commands[0].later_edit);
+        assert_eq!(task.commands[0].status, "timed_out");
+        assert_eq!(task.commands[0].source.call_id, "poll");
+        assert_eq!(task.commands[1].source.call_id, "other");
+    }
+}

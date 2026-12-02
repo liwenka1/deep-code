@@ -133,6 +133,7 @@ fn contract_sample(
 ) -> Value {
     let report = output::PrintReport {
         status: "finished",
+        task: Default::default(),
         result: "answer".to_string(),
         reasoning: String::new(),
         error: error.map(str::to_string),

@@ -230,7 +230,9 @@ pub fn runtime_system_prompt(
         return base;
     }
     let summary = build_workspace_summary(&roots.primary, &roots.extras);
-    format!("{base}\n\n{summary}")
+    format!(
+        "{base}\n\n{summary}\n\nTrace callers and aliases with grep_files before reading files. Use its matching lines and context when sufficient. Run checks as standalone commands in their working directory; piping a test to tail can hide its exit code. Report the exact scope and failing evidence, and rerun affected checks after edits."
+    )
 }
 
 /// Rebuild with grants already held by this process. Their canonical spelling

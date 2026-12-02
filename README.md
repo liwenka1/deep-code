@@ -154,6 +154,7 @@ deepcode -p "..." --output-format stream-json    # NDJSON, same envelopes as the
 | field | type | notes |
 | --- | --- | --- |
 | `status` | string | `finished` / `incomplete` / `cancelled` / `timeout` / `error` — the field to branch on |
+| `task` | object | Session requests, observed edits and command attempts with scope, process status, exit code, later edits and transcript source. Also available as `task.evidence` on successful turns. |
 | `result` | string | the answer; empty unless `status` is `finished` |
 | `reasoning` | string | the turn's reasoning text, empty when the model emitted none |
 | `error` | string (optional) | present exactly when `status` is not `finished` |

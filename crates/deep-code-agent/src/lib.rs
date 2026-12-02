@@ -35,8 +35,10 @@ mod session_store;
 mod shell_tools;
 mod skills;
 mod subagent;
+mod task_evidence;
 #[cfg(test)]
 mod test_symlinks;
+pub use task_evidence::{CallSource, CommandEvidence, EditEvidence, TaskEvidence};
 mod text_sanitize;
 mod text_util;
 mod todo_tool;

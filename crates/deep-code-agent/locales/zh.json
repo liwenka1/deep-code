@@ -177,6 +177,7 @@
   "HintContext": "查看模型此刻实际拥有的上下文",
   "HintInit": "让模型为本仓库起草 AGENTS.md",
   "HintSkill": "运行 skill：/skill <名称> [参数]；只打 /skill 列出全部",
+  "HintHandoff": "查看用户要求、工具写入及命令执行结果",
   "HintDiff": "显示工作区相对 HEAD 的改动：/diff [路径]",
   "ContextHeader": "模型当前上下文 · {messages} 条消息 · 约 {tokens} tokens",
   "ContextElided": "… 中间省略 {count} 条 …",

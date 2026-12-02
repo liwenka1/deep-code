@@ -172,6 +172,11 @@ pub enum RuntimeEvent {
         save_error: Option<String>,
         updated_at_ms: u64,
     },
+    /// Recorded session facts at a turn boundary, independent of the assistant answer.
+    TaskEvidence {
+        turn_id: TurnId,
+        evidence: Box<crate::TaskEvidence>,
+    },
     /// Current turn finished cleanly (no further provider activity).
     TurnFinished {
         turn_id: TurnId,
@@ -245,6 +250,7 @@ impl RuntimeEvent {
             Self::ImageRequestPrepared { .. } => "image.request_prepared",
             Self::RootGranted { .. } => "root.granted",
             Self::SessionUpdated { .. } => "session.updated",
+            Self::TaskEvidence { .. } => "task.evidence",
             Self::TurnFinished { .. } => "turn.completed",
             Self::TurnCancelled { .. } => "turn.cancelled",
             Self::CheckpointCreated { .. } => "checkpoint.created",
@@ -267,6 +273,7 @@ impl RuntimeEvent {
     pub fn turn_id(&self) -> Option<&TurnId> {
         match self {
             Self::TurnStarted { turn_id, .. }
+            | Self::TaskEvidence { turn_id, .. }
             | Self::UserMessageInjected { turn_id, .. }
             | Self::UserRetryUnavailable { turn_id, .. }
             | Self::AssistantDelta { turn_id, .. }

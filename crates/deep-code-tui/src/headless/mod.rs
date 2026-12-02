@@ -173,6 +173,7 @@ async fn run_with_diagnostics(
         emit(diagnostics, "config", &message);
         let report = output::PrintReport {
             status: "error",
+            task: Default::default(),
             result: String::new(),
             reasoning: String::new(),
             error: Some(message),
@@ -480,6 +481,7 @@ async fn run_turn(
     };
 
     let report = output::PrintReport {
+        task: handle.task_evidence().await,
         status,
         result,
         reasoning: outcome.reasoning,

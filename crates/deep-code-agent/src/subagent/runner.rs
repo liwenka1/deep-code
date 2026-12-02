@@ -166,6 +166,7 @@ pub async fn run_subagent(
             | RuntimeEvent::UserMessageInjected { .. }
             | RuntimeEvent::UserRetryUnavailable { .. }
             | RuntimeEvent::ImageRequestPrepared { .. }
+            | RuntimeEvent::TaskEvidence { .. }
             | RuntimeEvent::Warning { .. } => {}
         }
     }

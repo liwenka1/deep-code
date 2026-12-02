@@ -63,6 +63,7 @@ pub(crate) const SLASH_COMMANDS: &[(&str, TextId, bool)] = &[
     ("/context", TextId::HintContext, false),
     ("/init", TextId::HintInit, false),
     ("/skill", TextId::HintSkill, true),
+    ("/handoff", TextId::HintHandoff, false),
     ("/diff", TextId::HintDiff, true),
     ("/lang", TextId::HintLang, true),
     ("/add-dir", TextId::HintAddDir, true),
@@ -91,6 +92,18 @@ impl App {
             }
             "/checkpoints" => {
                 self.restore_command("");
+                true
+            }
+            "/handoff" => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let evidence = tokio::task::block_in_place(|| {
+                        handle.block_on(self.runtime.task_evidence())
+                    });
+                    self.history
+                        .push(HistoryCell::system(crate::handoff::render(
+                            &evidence, self.lang, true,
+                        )));
+                }
                 true
             }
             "/sessions" => {

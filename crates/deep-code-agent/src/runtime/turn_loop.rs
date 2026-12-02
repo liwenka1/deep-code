@@ -496,6 +496,7 @@ impl AgentRuntime {
                     )
                     .await;
                 self.snapshot_completed_turn(&turn_id, &cancel, tx).await;
+                let evidence = self.task_evidence().await;
                 self.finish_turn(&turn_id).await;
                 drop(turn_start);
                 // Publish the completed save result, not the previous batch's
@@ -507,6 +508,13 @@ impl AgentRuntime {
                 // Surface any LSP warnings buffered since the last edit tool
                 // before the turn closes, so none are stranded to the next one.
                 self.drain_lsp_warnings(tx).await;
+                emit(
+                    tx,
+                    RuntimeEvent::TaskEvidence {
+                        turn_id: turn_id.clone(),
+                        evidence: Box::new(evidence),
+                    },
+                );
                 emit(
                     tx,
                     RuntimeEvent::TurnFinished {

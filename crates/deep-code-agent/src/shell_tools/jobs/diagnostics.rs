@@ -16,6 +16,10 @@ static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
         .expect("diagnostic line pattern")
 });
 
+pub(crate) fn is_diagnostic(line: &str) -> bool {
+    DIAGNOSTIC.is_match(line.as_bytes())
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DiagnosticLines {
     prefix: Vec<u8>,

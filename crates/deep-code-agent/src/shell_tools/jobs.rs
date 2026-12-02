@@ -15,6 +15,7 @@ use crate::tool::ToolError;
 use crate::workspace_policy::invalid;
 
 mod diagnostics;
+pub(crate) use diagnostics::is_diagnostic;
 mod render;
 #[cfg(test)]
 pub(super) use render::{job_details, job_text_snapshot, shell_text_output};

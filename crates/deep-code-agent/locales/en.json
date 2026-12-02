@@ -177,6 +177,7 @@
   "HintContext": "Show what the model's context currently holds",
   "HintInit": "Have the model draft AGENTS.md for this repository",
   "HintSkill": "Run a skill: /skill <name> [arguments]; bare /skill lists them",
+  "HintHandoff": "Show requests, observed edits and command results",
   "HintDiff": "Show the working tree's changes against HEAD: /diff [path]",
   "ContextHeader": "Model context · {messages} message(s) · ≈{tokens} tokens",
   "ContextElided": "… {count} message(s) elided …",

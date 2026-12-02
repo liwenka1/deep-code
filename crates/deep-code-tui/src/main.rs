@@ -8,6 +8,7 @@ mod eval_cli;
 mod event_routing;
 mod git_diff;
 mod github;
+mod handoff;
 mod headless;
 mod highlight;
 mod history;

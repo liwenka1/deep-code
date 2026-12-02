@@ -369,6 +369,7 @@ text_ids! {
     HintContext,
     HintInit,
     HintSkill,
+    HintHandoff,
     HintDiff,
     HintLang,
     HintAddDir,
