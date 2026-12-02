@@ -66,6 +66,9 @@ pub struct CommandEvidence {
     pub scope_truncated: bool,
     /// Recognized standalone test/build/lint invocation. The command itself is its scope.
     pub check: bool,
+    /// A leading check in a larger shell expression has no separate process receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_check: Option<String>,
     pub status: String,
     pub exit_code: Option<i64>,
     pub job_id: Option<String>,
@@ -195,6 +198,7 @@ impl TaskEvidence {
                 .to_owned(),
             check: details["verification"] == true
                 || is_check(command, args["verification"] == true),
+            suggested_check: wrapped_check(command).map(str::to_owned),
             status: status.into(),
             exit_code: details["exit_code"].as_i64(),
             job_id: job_id.map(str::to_owned),
@@ -224,6 +228,9 @@ impl TaskEvidence {
             observed.later_edit = existing.later_edit;
             observed.command.clone_from(&existing.command);
             observed.check = existing.check;
+            observed
+                .suggested_check
+                .clone_from(&existing.suggested_check);
             observed.cwd.clone_from(&existing.cwd);
             observed.scope_truncated = existing.scope_truncated;
             *existing = observed;
@@ -280,9 +287,22 @@ impl TaskEvidence {
 
     pub(crate) fn update_pending_checks(&mut self) {
         let mut scopes = std::collections::HashSet::new();
+        let mut suggestions = std::collections::HashSet::new();
         self.pending_checks.clear();
         for (index, cmd) in self.commands.iter().enumerate().rev() {
-            if !cmd.check || (!cmd.scope_truncated && !scopes.insert((&cmd.cwd, &cmd.command))) {
+            if !cmd.check {
+                if let Some(scope) = cmd.suggested_check.as_deref() {
+                    let key = (cmd.cwd.as_str(), scope);
+                    if !scopes.contains(&key) && suggestions.insert(key) {
+                        self.pending_checks.push(PendingCheck {
+                            command_index: index,
+                            reason: "wrapped_command".into(),
+                        });
+                    }
+                }
+                continue;
+            }
+            if !cmd.scope_truncated && !scopes.insert((cmd.cwd.as_str(), cmd.command.as_str())) {
                 continue;
             }
             let reason = match (cmd.status.as_str(), cmd.exit_code) {
@@ -340,6 +360,22 @@ pub(crate) fn is_check(command: &str, declared: bool) -> bool {
             | ["python" | "python3", "-m", "unittest" | "pytest", ..]
             | ["bash", "scripts/preflight.sh"]
     )
+}
+
+/// Suggest a standalone invocation only for a plain, recognizable leading
+/// command. Never infer the status of a subprocess or execute the suggestion.
+pub(crate) fn wrapped_check(command: &str) -> Option<&str> {
+    let end = command.find(['|', ';', '&', '<', '>', '\n'])?;
+    let mut prefix = command[..end].trim();
+    if command[end..].starts_with('>')
+        && let Some(before_fd) = command[..end].strip_suffix(" 2")
+    {
+        prefix = before_fd.trim();
+    }
+    if prefix.len() > 240 || command[end..].trim() == ";" || !is_check(prefix, false) {
+        return None;
+    }
+    Some(prefix)
 }
 
 fn failure_excerpt(details: &Value) -> Option<String> {
@@ -514,6 +550,36 @@ mod tests {
         assert!(task.limited && task.edits.is_empty() && !task.commands[1].later_edit);
         assert_eq!(task.pending_checks.len(), 1);
         assert_eq!(task.pending_checks[0].command_index, 0);
+    }
+
+    #[test]
+    fn a_wrapped_test_suggests_a_rerun_until_a_later_standalone_receipt() {
+        for compound in ["npm test 2>&1 | tail -20", "npm test; echo \"EXIT=$?\""] {
+            assert_eq!(wrapped_check(compound), Some("npm test"));
+            let wrapped = call(
+                "pipeline",
+                "shell",
+                json!({"command": compound}),
+                Some(json!({"cwd":"pkg","status":"completed","exit_code":0})),
+            );
+            let task = TaskEvidence::from_entries(&[run("red", "failed", 1), wrapped.clone()]);
+            assert!(!task.commands[1].check);
+            assert_eq!(task.pending_checks[0].reason, "wrapped_command");
+            assert_eq!(task.pending_checks[1].reason, "failed");
+            let mut task = TaskEvidence::from_entries(&[wrapped, run("green", "completed", 0)]);
+            task.commands[1].tree_before = Some("same".into());
+            task.current_tree = Some("same".into());
+            task.update_pending_checks();
+            assert!(task.pending_checks.is_empty());
+        }
+        for simple in [
+            "npm test",
+            "npm test;",
+            "echo 'npm test | tail'",
+            "node --test 'a|b'",
+        ] {
+            assert_eq!(wrapped_check(simple), None);
+        }
     }
 
     #[test]

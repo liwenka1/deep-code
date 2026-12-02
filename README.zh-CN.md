@@ -178,7 +178,7 @@ deepcode -p "..." --output-format stream-json    # NDJSON 逐事件,与 serve �
 
 - `requests` 保留原始目标和近期补充。`baseline.dirty_paths` 记录会话建立时已经存在的改动。`edits` 记录文件工具观察到的实际写入，附带原工具调用 ID。终端中的 `/diff` 仍展示工作区相对 HEAD 的总差异。外部编辑和 shell 写入可能也在其中。
 - `commands` 记录命令、目录、最后观察到的进程状态和退出码。`diagnostic` 包含失败摘录，`logs` 给出已落盘的输出路径。`source.call_id` 可在 `session export` 定位原始回执。工具能用 `verification: true` 标记自定义独立检查，带管道的命令只记录其实际退出状态。
-- `pending_checks` 通过 `command_index` 指向待核实的检查。完整测试失败后，即使另一个较小范围的命令通过，完整测试仍在这里。同一目录和命令的复验会更新该范围。无检查时 `commands` 中没有 `check: true`。检查通过仅能证明所列命令当时成功。
+- `pending_checks` 通过 `command_index` 指向待核实的检查。完整测试失败后，即使另一个较小范围的命令通过，完整测试仍在这里。同一目录和命令的复验会更新该范围。组合命令开头有可识别的检查时，`suggested_check` 给出可单独补跑的命令。无独立检查时 `commands` 中没有 `check: true`。检查通过仅能证明所列命令当时成功。
 - 普通 Git 主根内的独立检查会在启动前采样工作树 `tree_before`，交接时可与 `current_tree` 比较。采样最多覆盖 2048 个路径和 16 MiB 的文件内容，排除 Git 忽略的未跟踪文件和 `.deep-code`。其他写根和缺少版本记录的命令保留实际执行结果。摘要列出最近 32 次命令和写入，`limited` 表示可见证据受限。
 - 对 `unknown_calls`，先核实所列目标、当前差异或命令产物，再决定是否补做。更新已有文件可以使用精确补丁，或将 `read_file` 返回的 `sha256` 作为 `write_file.expected_sha256`。较大的文件可在读取时指定 `include_sha256: true`。
 

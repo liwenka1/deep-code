@@ -133,6 +133,11 @@ fn render_snapshot(snapshot: &ExecutionSnapshot, denial: Option<&str>) -> String
             "closed"
         },
     );
+    if let Some(scope) = crate::task_evidence::wrapped_check(&snapshot.command) {
+        out.push_str(&format!(
+            "[The exit status covers the entire shell expression. To verify the check, run {scope:?} as a standalone command in the same directory.]\n"
+        ));
+    }
     if snapshot.stdout.text.is_empty() && snapshot.stderr.text.is_empty() {
         out.push_str("(no output)\n");
     }

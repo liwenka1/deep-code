@@ -1169,6 +1169,15 @@ fn silent_tail_cut_now_carries_a_truncation_note() {
     );
 }
 
+#[test]
+fn wrapped_check_output_prompts_for_the_missing_exit_status() {
+    let mut job = finished_job(JobStatus::Completed, true, "");
+    job.command = "npm test; echo \"EXIT=$?\"".into();
+    let output = shell_text_output("job_1", &job, 4096);
+    assert!(output.contains("run \"npm test\" as a standalone command"));
+    assert_eq!(job_details("job_1", &job)["exit_code"], 0);
+}
+
 fn finished_job(status: JobStatus, sandboxed: bool, stderr_text: &str) -> JobState {
     let stderr = SharedBuffer::default();
     stderr.push(stderr_text.as_bytes());

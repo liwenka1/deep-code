@@ -88,13 +88,20 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
             }
             .into(),
         );
-        for pending in &task.pending_checks {
+        let visible = if full { task.pending_checks.len() } else { 3 };
+        for pending in task.pending_checks.iter().take(visible) {
             let cmd = &task.commands[pending.command_index];
             lines.push(format!(
                 "  {} · {} · {}",
                 cmd.cwd,
-                cmd.command,
+                cmd.suggested_check.as_deref().unwrap_or(&cmd.command),
                 follow_up(&pending.reason, zh)
+            ));
+        }
+        if task.pending_checks.len() > visible {
+            lines.push(format!(
+                "  +{} · /handoff",
+                task.pending_checks.len() - visible
             ));
         }
     }
@@ -114,7 +121,7 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
             if zh {
                 "结果未知，先核实工作区再重试"
             } else {
-                "Outcome unknown; inspect workspace before retry"
+                "Outcome unknown. Inspect the workspace before retrying"
             },
             call.tool,
             call.call_id,
@@ -139,16 +146,18 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
 
 fn follow_up(reason: &str, zh: bool) -> &str {
     match reason {
+        "wrapped_command" if zh => "只取得组合命令的退出码，单独运行此检查",
+        "wrapped_command" => "run this check alone to obtain its exit status",
         "failed" if zh => "查看失败行，修复后重跑",
         "failed" => "inspect the failure and rerun",
         "not_run" if zh => "未启动，核对执行条件",
-        "not_run" => "did not start; check execution conditions",
+        "not_run" => "did not start. Check execution conditions",
         "interrupted" if zh => "已中断，需重跑",
-        "interrupted" => "interrupted; rerun",
+        "interrupted" => "interrupted. Rerun the check",
         "last_seen_running" if zh => "上次仍在运行，核实作业状态",
-        "last_seen_running" => "last seen running; inspect job",
+        "last_seen_running" => "last seen running. Inspect the job",
         "later_edit" | "worktree_changed" if zh => "工作区有后续改动，需复验",
-        "later_edit" | "worktree_changed" => "workspace changed; rerun",
+        "later_edit" | "worktree_changed" => "workspace changed. Rerun the check",
         "version_unconfirmed" if zh => "版本未核实，确认当前工作区",
         "version_unconfirmed" => "inspect current source version",
         _ if zh => "结果未知，先核实执行记录",
@@ -188,7 +197,7 @@ fn command_line(cmd: &CommandEvidence, current: Option<&str>, zh: bool, full: bo
         line.push_str(if zh {
             " · 后来有编辑，需复验"
         } else {
-            " · edited afterwards; recheck"
+            " · edited afterwards. Recheck"
         });
     }
     if cmd.check && (cmd.tree_before.is_none() || current.is_none()) && cmd.exit_code.is_some() {

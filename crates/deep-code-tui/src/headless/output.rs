@@ -41,8 +41,9 @@ impl OutputFormat {
 /// the same totals without re-deriving them from deltas.
 #[derive(Debug, Serialize)]
 pub(crate) struct PrintReport {
-    /// `finished` | `incomplete` | `cancelled` | `timeout` | `error`.
+    /// Observations from the session's recorded exchanges.
     pub task: deep_code_agent::TaskEvidence,
+    /// `finished` | `incomplete` | `cancelled` | `timeout` | `error`.
     pub status: &'static str,
     /// The turn's answer (empty unless `status == "finished"`).
     pub result: String,

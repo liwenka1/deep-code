@@ -231,7 +231,7 @@ pub fn runtime_system_prompt(
     }
     let summary = build_workspace_summary(&roots.primary, &roots.extras);
     format!(
-        "{base}\n\n{summary}\n\nTrace callers and aliases with grep_files before reading files. Use its matching lines and context when sufficient. Run checks as standalone commands in their working directory; piping a test to tail can hide its exit code. Report the exact scope and failing evidence, and rerun affected checks after edits."
+        "{base}\n\n{summary}\n\nTrace callers and aliases with grep_files before reading files. Use its matching lines and context when sufficient. Give each check its own shell call in the appropriate cwd. The tool already captures output and exit code. Run status, diff and other inspections in separate calls. Report the exact scope and failing evidence, and rerun affected checks after edits."
     )
 }
 
