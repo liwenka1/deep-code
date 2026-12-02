@@ -78,6 +78,22 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
         );
     } else if let Some(cmd) = task.latest_check().or(task.commands.last()) {
         lines.push(command_line(cmd, task.current_tree.as_deref(), zh, false));
+        if let Some(previous) = task.prior_check_with_exit() {
+            lines.push(
+                if zh {
+                    "上一次取得退出码的检查"
+                } else {
+                    "Previous check with an exit code"
+                }
+                .into(),
+            );
+            lines.push(command_line(
+                previous,
+                task.current_tree.as_deref(),
+                zh,
+                false,
+            ));
+        }
     }
     if !task.pending_checks.is_empty() {
         lines.push(

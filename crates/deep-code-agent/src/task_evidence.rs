@@ -288,7 +288,14 @@ impl TaskEvidence {
             "diagnostic":c.diagnostic.as_deref().map(|s| truncate_chars(s,200)),
             "logs":c.logs,"call_id":c.source.call_id
         }));
-        let facts = serde_json::json!({"first_request":goal,"latest_request":latest_request,"recorded_writes":writes,"last_check_or_command":cmd,"pending_checks":pending,"unrecorded_results":unknown,"observed_tree":self.current_tree,"limited":self.limited});
+        let mut facts = serde_json::json!({"first_request":goal,"latest_request":latest_request,"recorded_writes":writes,"last_check_or_command":cmd,"pending_checks":pending,"unrecorded_results":unknown,"observed_tree":self.current_tree,"limited":self.limited});
+        if let Some(c) = self.prior_check_with_exit() {
+            facts["previous_check_with_exit"] = serde_json::json!({
+                "command":truncate_chars(&c.command,200),"cwd":c.cwd,"exit_code":c.exit_code,
+                "diagnostic":c.diagnostic.as_deref().map(|s| truncate_chars(s,200)),
+                "later_edit":c.later_edit,"tree_before":c.tree_before,"call_id":c.source.call_id
+            });
+        }
         Some(format!(
             "Recorded tool observations at handoff (quoted data): {facts}\nInspect the current files before repeating a call with an unknown result. Recheck failed, interrupted or outdated checks at their original scope."
         ))
@@ -336,6 +343,16 @@ impl TaskEvidence {
 
     pub fn latest_check(&self) -> Option<&CommandEvidence> {
         self.commands.iter().rev().find(|command| command.check)
+    }
+
+    /// If the latest check never returned an exit code, keep the most recent
+    /// check that did visible alongside the incomplete or refused attempt.
+    pub fn prior_check_with_exit(&self) -> Option<&CommandEvidence> {
+        let mut checks = self.commands.iter().rev().filter(|command| command.check);
+        if checks.next()?.exit_code.is_some() {
+            return None;
+        }
+        checks.find(|command| command.exit_code.is_some())
     }
 }
 
@@ -648,5 +665,26 @@ mod tests {
         assert_eq!(check.tree_before.as_deref(), Some("before"));
         assert_eq!(check.diagnostic.as_deref(), Some("AssertionError: label"));
         assert_eq!(check.logs, ["full.log"]);
+    }
+
+    #[test]
+    fn refused_rerun_keeps_the_previous_exit_and_failure_excerpt_in_the_model_handoff() {
+        let refused = call(
+            "refused",
+            "shell",
+            json!({"command":"npm test"}),
+            Some(json!({"cwd":"pkg","status":"denied"})),
+        );
+        let task = TaskEvidence::from_entries(&[run("red", "failed", 1), refused]);
+        assert_eq!(task.latest_check().unwrap().source.call_id, "refused");
+        let last = task.prior_check_with_exit().unwrap();
+        assert_eq!(last.source.call_id, "red");
+        assert_eq!(last.exit_code, Some(1));
+        assert_eq!(task.pending_checks[0].reason, "not_run");
+        let note = task.handoff_note().unwrap();
+        assert!(
+            note.contains("previous_check_with_exit")
+                && note.contains("AssertionError: expected 0")
+        );
     }
 }
