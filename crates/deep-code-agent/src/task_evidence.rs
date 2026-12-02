@@ -233,6 +233,15 @@ impl TaskEvidence {
                 .clone_from(&existing.suggested_check);
             observed.cwd.clone_from(&existing.cwd);
             observed.scope_truncated = existing.scope_truncated;
+            if observed.tree_before.is_none() {
+                observed.tree_before.clone_from(&existing.tree_before);
+            }
+            if observed.diagnostic.is_none() {
+                observed.diagnostic.clone_from(&existing.diagnostic);
+            }
+            if observed.logs.is_empty() {
+                observed.logs.clone_from(&existing.logs);
+            }
             *existing = observed;
         } else {
             self.limited |= observed.scope_truncated;
@@ -603,5 +612,41 @@ mod tests {
         assert_eq!(task.commands[0].status, "timed_out");
         assert_eq!(task.commands[0].source.call_id, "poll");
         assert_eq!(task.commands[1].source.call_id, "other");
+    }
+
+    #[test]
+    fn a_later_page_of_job_output_preserves_the_failure_and_original_log() {
+        let start = call(
+            "start",
+            "job",
+            json!({"action":"start","command":"npm test"}),
+            Some(
+                json!({"command":"npm test","job_id":"one","status":"running","tree_before":"before"}),
+            ),
+        );
+        let failed = call(
+            "failed",
+            "job",
+            json!({"action":"status","job_id":"one"}),
+            Some(
+                json!({"command":"npm test","job_id":"one","status":"failed","exit_code":1,
+                "stderr":{"text":"AssertionError: label","spill":{"path":"full.log"}}}),
+            ),
+        );
+        let page = call(
+            "page",
+            "job",
+            json!({"action":"tail","job_id":"one","start_byte":0}),
+            Some(
+                json!({"command":"npm test","job_id":"one","status":"failed","exit_code":1,
+                "output_page":{"text":"earlier output"}}),
+            ),
+        );
+        let task = TaskEvidence::from_entries(&[start, failed, page]);
+        let check = task.latest_check().unwrap();
+        assert_eq!(check.source.call_id, "page");
+        assert_eq!(check.tree_before.as_deref(), Some("before"));
+        assert_eq!(check.diagnostic.as_deref(), Some("AssertionError: label"));
+        assert_eq!(check.logs, ["full.log"]);
     }
 }
