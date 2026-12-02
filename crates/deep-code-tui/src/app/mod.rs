@@ -896,6 +896,7 @@ impl App {
         // staging fix exists to prevent, on the more common resume entry point.
         if let Some(record) = resume_record.as_ref() {
             history.extend(hydrate_history(record));
+            history.extend(crate::handoff::resumed(record, lang));
         }
 
         // Config warnings obey the same ordering, and for the same reason: they

@@ -478,6 +478,7 @@ impl AgentRuntime {
     ) {
         let mut message =
             crate::error::redact_api_key(self.config.api_key.as_deref(), message, false);
+        let evidence = self.recorded_task_evidence().await;
         let Some(closed) = self.close_turn(turn_id, Some(&message)).await else {
             return;
         };
@@ -485,6 +486,13 @@ impl AgentRuntime {
             persistence.actor.flush().await;
         }
         self.emit_session_updated(tx).await;
+        emit(
+            tx,
+            RuntimeEvent::TaskEvidence {
+                turn_id: turn_id.clone(),
+                evidence: Box::new(evidence),
+            },
+        );
         let kind = match (closed.rejected, closed.draft_retained, kind) {
             (true, true, RuntimeFailureKind::Execution) => RuntimeFailureKind::Submission,
             (true, false, kind) => {

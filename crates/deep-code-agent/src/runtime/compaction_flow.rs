@@ -345,6 +345,11 @@ impl AgentRuntime {
                 return FoldOutcome::Failed(reason);
             }
         };
+        let mut summary = summary;
+        let facts = crate::TaskEvidence::from_entries(plan.archived(&current));
+        if let Some(note) = facts.handoff_note() {
+            summary.push_str(&format!("\n\n{note}"));
+        }
         let mut result = apply_compaction(&current, &plan, summary);
         let kept_from = plan.tail_start();
         let archived = plan.archived(&current);

@@ -979,15 +979,45 @@ impl AgentRuntime {
     /// Snapshot the current wire-derived message history. Mostly for
     /// tests/debugging.
     pub async fn task_evidence(&self) -> crate::TaskEvidence {
-        let entries = self.state.lock().await.session.entries().to_vec();
-        let mut evidence = crate::TaskEvidence::from_entries(&entries);
-        evidence.baseline = self.workspace_baseline.clone();
-        evidence.workspace = self.workspace.as_ref().map(|p| p.display().to_string());
+        let mut evidence = self.recorded_task_evidence().await;
         if evidence.commands.iter().any(|c| c.tree_before.is_some())
             && let Some(root) = &self.workspace
         {
             evidence.current_tree = crate::WorkspaceBaseline::tree(root).await;
         }
+        evidence
+    }
+
+    pub(super) async fn recorded_task_evidence(&self) -> crate::TaskEvidence {
+        let entries = self.state.lock().await.session.entries().to_vec();
+        let archived = entries.iter().any(|e| {
+            matches!(
+                e.kind,
+                crate::EntryKind::Compaction {
+                    has_archive: true,
+                    ..
+                }
+            )
+        });
+        let store = self
+            .persistence
+            .as_ref()
+            .and_then(|p| p.store.clone())
+            .filter(|_| archived);
+        let mut evidence = if let Some(store) = store {
+            let source = entries.clone();
+            tokio::task::spawn_blocking(move || {
+                store.task_evidence(&source, &CancellationToken::new())
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| crate::TaskEvidence::from_entries(&entries))
+        } else {
+            crate::TaskEvidence::from_entries(&entries)
+        };
+        evidence.baseline = self.workspace_baseline.clone();
+        evidence.workspace = self.workspace.as_ref().map(|p| p.display().to_string());
         evidence
     }
 

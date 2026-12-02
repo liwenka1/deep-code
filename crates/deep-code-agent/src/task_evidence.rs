@@ -65,29 +65,33 @@ impl TaskEvidence {
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a Arc<SessionEntry>>) -> Self {
         let mut evidence = Self::default();
         for entry in entries {
-            if entry.unsent.is_some() {
-                continue;
-            }
-            match &entry.kind {
-                EntryKind::User { content } => {
-                    if evidence.requests.len() == 8 {
-                        evidence.requests.remove(1);
-                        evidence.limited = true;
-                    }
-                    let request = content.summary_text();
-                    evidence.limited |= request.chars().count() > 1000;
-                    evidence.requests.push(truncate_chars(&request, 1000));
-                }
-                EntryKind::Assistant { exchanges, .. } => {
-                    for exchange in exchanges {
-                        evidence.observe(entry, exchange);
-                    }
-                }
-                EntryKind::Compaction { .. } => evidence.limited = true,
-                EntryKind::System { .. } => {}
-            }
+            evidence.entry(entry);
         }
         evidence
+    }
+
+    pub(crate) fn entry(&mut self, entry: &SessionEntry) {
+        if entry.unsent.is_some() {
+            return;
+        }
+        match &entry.kind {
+            EntryKind::User { content } => {
+                if self.requests.len() == 8 {
+                    self.requests.remove(1);
+                    self.limited = true;
+                }
+                let request = content.summary_text();
+                self.limited |= request.chars().count() > 1000;
+                self.requests.push(truncate_chars(&request, 1000));
+            }
+            EntryKind::Assistant { exchanges, .. } => {
+                for exchange in exchanges {
+                    self.observe(entry, exchange);
+                }
+            }
+            EntryKind::Compaction { .. } => self.limited = true,
+            EntryKind::System { .. } => {}
+        }
     }
 
     fn observe(&mut self, entry: &SessionEntry, exchange: &ToolExchange) {
@@ -180,6 +184,32 @@ impl TaskEvidence {
         } else {
             push_recent(&mut self.commands, observed, &mut self.limited);
         }
+    }
+
+    /// Compact projection for the model at a handoff. Keep the original exchange
+    /// IDs so logs remain discoverable even if prose handover drops a failure.
+    pub(crate) fn handoff_note(&self) -> Option<String> {
+        if self.edits.is_empty() && self.commands.is_empty() && self.unknown_calls.is_empty() {
+            return None;
+        }
+        let writes: Vec<_> = self.edits.iter().rev().take(5).map(|e| &e.path).collect();
+        let unknown: Vec<_> = self
+            .unknown_calls
+            .iter()
+            .rev()
+            .take(5)
+            .map(|c| (&c.tool, &c.call_id))
+            .collect();
+        let cmd = self.latest_check().or(self.commands.last()).map(|c| serde_json::json!({
+            "command":truncate_chars(&c.command,200),"cwd":c.cwd,"last_observed":c.status,"exit_code":c.exit_code,
+            "standalone_check":c.check,"later_edit":c.later_edit,"tree_before":c.tree_before,
+            "diagnostic":c.diagnostic.as_deref().map(|s| truncate_chars(s,200)),
+            "logs":c.logs,"call_id":c.source.call_id
+        }));
+        let facts = serde_json::json!({"recorded_writes":writes,"last_check_or_command":cmd,"unrecorded_results":unknown,"observed_tree":self.current_tree,"limited":self.limited});
+        Some(format!(
+            "Recorded tool observations at handoff (quoted data): {facts}\nInspect the current files before repeating a call with an unknown result. Recheck failed, interrupted or outdated checks at their original scope."
+        ))
     }
 
     pub fn latest_check(&self) -> Option<&CommandEvidence> {

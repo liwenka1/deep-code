@@ -20,9 +20,13 @@ impl WorkspaceBaseline {
         Self::observe(root, true).ok()
     }
 
+    pub(crate) fn sample_tree(root: &Path) -> Option<String> {
+        Self::observe(root, false).ok().map(|s| s.tree)
+    }
+
     pub(crate) async fn tree(root: &Path) -> Option<String> {
         let root = root.to_owned();
-        tokio::task::spawn_blocking(move || Self::observe(&root, false).ok().map(|s| s.tree))
+        tokio::task::spawn_blocking(move || Self::sample_tree(&root))
             .await
             .ok()
             .flatten()

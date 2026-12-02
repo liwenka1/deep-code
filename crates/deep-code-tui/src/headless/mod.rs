@@ -401,6 +401,7 @@ async fn run_turn(
                     // the first poll of the drive (which submits the prompt).
                     if !turn_started.get() {
                         break drive::DriveOutcome {
+                            task: None,
                             status: DriveStatus::Cancelled,
                             reasoning: String::new(),
                             usage: None,
@@ -418,6 +419,7 @@ async fn run_turn(
                     // poll must not submit a fresh, uncancelled turn afterwards.
                     if !turn_started.get() {
                         break drive::DriveOutcome {
+                            task: None,
                             status: DriveStatus::Cancelled,
                             reasoning: String::new(),
                             usage: None,
@@ -481,7 +483,7 @@ async fn run_turn(
     };
 
     let report = output::PrintReport {
-        task: handle.task_evidence().await,
+        task: outcome.task.unwrap_or_default(),
         status,
         result,
         reasoning: outcome.reasoning,

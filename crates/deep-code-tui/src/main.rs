@@ -65,6 +65,7 @@ async fn run() -> anyhow::Result<()> {
             .await
         }
         RunMode::Eval(args) => eval_cli::run_eval(args).await,
+        RunMode::SessionHandoff { id } => session_cli::handoff(id),
         RunMode::SessionList => session_cli::list(),
         RunMode::SessionDelete { id } => session_cli::delete(id),
         RunMode::SessionExport { id } => session_cli::export(id),

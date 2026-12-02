@@ -254,6 +254,70 @@ impl JsonSessionStore {
         Ok(())
     }
 
+    /// Handoff for a saved session, sampled in the caller's pinned workspace.
+    pub fn session_evidence(
+        &self,
+        record: &SessionRecord,
+        cancel: &CancellationToken,
+    ) -> Result<crate::TaskEvidence, SessionStoreError> {
+        let mut task = self.task_evidence(&record.entries, cancel)?;
+        task.baseline = record.workspace_baseline.clone();
+        task.workspace = Some(self.workspace.display().to_string());
+        if task.commands.iter().any(|c| c.tree_before.is_some()) {
+            task.current_tree = crate::WorkspaceBaseline::sample_tree(&self.workspace);
+        }
+        Ok(task)
+    }
+
+    /// Fold the authenticated originals in conversation order. Keep a single archive
+    /// segment in memory; deep chains cost a second read of all but the oldest.
+    pub fn task_evidence(
+        &self,
+        entries: &[Arc<SessionEntry>],
+        cancel: &CancellationToken,
+    ) -> Result<crate::TaskEvidence, SessionStoreError> {
+        let mut evidence = crate::TaskEvidence::default();
+        let mut users = HashSet::new();
+        let mut fold = |segment: &[Arc<SessionEntry>]| {
+            for entry in segment {
+                if has_archive(entry)
+                    || (matches!(entry.kind, EntryKind::User { .. })
+                        && !users.insert(entry.id.clone()))
+                {
+                    continue;
+                }
+                evidence.entry(entry);
+            }
+        };
+        let mut newer = Vec::new();
+        let mut oldest: Option<SessionRecord> = None;
+        self.visit_archives(entries, cancel, |record| {
+            if let Some(previous) = oldest.replace(record) {
+                newer.push(previous.id);
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if let Some(record) = oldest {
+            fold(&record.entries);
+        }
+        if !newer.is_empty() {
+            let archives = self.archive_store(false)?;
+            for id in newer.into_iter().rev() {
+                check_scan_cancelled(cancel)?;
+                let path = archives.path_for(&id)?;
+                let (record, _) = archives.read_sized(&path, Some(cancel))?;
+                if record.id != id || record.workspace != self.workspace {
+                    return Err(SessionStoreError::AuthenticationFailed {
+                        path: path.display().to_string(),
+                    });
+                }
+                fold(&record.entries);
+            }
+        }
+        fold(entries);
+        Ok(evidence)
+    }
+
     /// Expand the transcript of a loaded session for display. A summary from
     /// before transcript archiving remains in place.
     pub fn transcript_entries(

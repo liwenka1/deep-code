@@ -122,6 +122,9 @@ pub enum RunMode {
         add_dirs: Vec<PathBuf>,
     },
     SessionList,
+    SessionHandoff {
+        id: String,
+    },
     SessionDelete {
         id: String,
     },
@@ -776,7 +779,7 @@ fn require_value(args: &mut Vec<String>, flag: &str) -> String {
 fn parse_session_command(mut args: Vec<String>) -> CliArgs {
     let prog = program_name();
     let Some(subcommand) = args.first().cloned() else {
-        eprintln!("Usage: {prog} session <list|resume|delete|export> [id]");
+        eprintln!("Usage: {prog} session <list|resume|delete|export|handoff> [id]");
         print_session_usage();
         std::process::exit(2);
     };
@@ -821,17 +824,18 @@ fn parse_session_command(mut args: Vec<String>) -> CliArgs {
                 mode: RunMode::SessionDelete { id },
             }
         }
-        "export" => {
-            let Some(id) = args.first().cloned() else {
-                eprintln!("Usage: {prog} session export <id>");
+        "handoff" | "export" => {
+            let [id] = args.as_slice() else {
+                eprintln!("Usage: {prog} session {subcommand} <id>");
                 std::process::exit(2);
             };
-            if args.len() > 1 {
-                eprintln!("Usage: {prog} session export <id>");
-                std::process::exit(2);
-            }
+            let id = id.clone();
             CliArgs {
-                mode: RunMode::SessionExport { id },
+                mode: if subcommand == "handoff" {
+                    RunMode::SessionHandoff { id }
+                } else {
+                    RunMode::SessionExport { id }
+                },
             }
         }
         other => {
@@ -975,7 +979,7 @@ fn usage_text() -> String {
         format!("  {prog} github status                 # show the CI bot's status"),
         format!("  {prog} doctor [--json]"),
         format!("  {prog} serve [--host HOST] [--port PORT]"),
-        format!("  {prog} session list|resume|delete|export"),
+        format!("  {prog} session list|resume|delete|export|handoff"),
         format!("  {prog} eval [--subset lite] [--split dev|test] [--sample N] [--parallel N]"),
         "              [--timeout SECS] [--out DIR] [--resume] [--json] [--markdown]".to_string(),
         String::new(),

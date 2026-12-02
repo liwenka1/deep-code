@@ -1206,6 +1206,8 @@ impl App {
         self.history_draft.retry_draft_id = None;
         if let Some(effective_record) = effective_record {
             self.history.extend(hydrate_history(effective_record));
+            self.history
+                .extend(crate::handoff::resumed(effective_record, self.lang));
         }
         // After the rebuild, so the clear above cannot erase them: resuming is
         // the path that drops grants carrying no valid authorship tag, and the

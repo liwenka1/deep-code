@@ -68,6 +68,13 @@ fn yolo_ambient_network(
     plan
 }
 
+pub(super) fn may_have_effects(name: &str) -> bool {
+    !matches!(
+        name,
+        "list_dir" | "read_file" | "grep_files" | "todo_write" | "skill"
+    )
+}
+
 pub(crate) const CANCELLED_TOOL_RESULT: &str =
     "用户取消了本轮，该工具调用未执行 (cancelled by user)";
 
@@ -456,7 +463,15 @@ impl AgentRuntime {
         turn_id: &TurnId,
         tx: &mpsc::UnboundedSender<RuntimeEvent>,
     ) {
+        let evidence = self.recorded_task_evidence().await;
         self.finish_turn(turn_id).await;
+        emit(
+            tx,
+            RuntimeEvent::TaskEvidence {
+                turn_id: turn_id.clone(),
+                evidence: Box::new(evidence),
+            },
+        );
         emit(
             tx,
             RuntimeEvent::TurnCancelled {
@@ -531,8 +546,12 @@ impl AgentRuntime {
                 record_boundary_denial(&mut state, call, &result);
             }
         }
-        // Persistence and SessionUpdated are flushed once per batch boundary
-        // (see process_tool_batch / finish_cancelled_calls), not per call.
+        if may_have_effects(&call.name)
+            && let Some(p) = &self.persistence
+        {
+            self.persist().await;
+            p.actor.flush().await;
+        }
         emit(
             tx,
             RuntimeEvent::ToolCallFinished {

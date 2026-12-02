@@ -22,6 +22,7 @@ pub(crate) enum DriveStatus {
 
 #[derive(Debug)]
 pub(crate) struct DriveOutcome {
+    pub task: Option<deep_code_agent::TaskEvidence>,
     pub status: DriveStatus,
     /// Whole-turn reasoning text, accumulated across every request of the
     /// turn — same shape the bot posts into its folded "thinking" block.
@@ -41,6 +42,7 @@ pub(crate) async fn drive_to_completion(
     on_event: &mut impl AsyncFnMut(&RuntimeEvent) -> std::io::Result<()>,
 ) -> DriveOutcome {
     let mut outcome = DriveOutcome {
+        task: None,
         status: DriveStatus::Incomplete("turn event stream ended without a terminal event".into()),
         reasoning: String::new(),
         usage: None,
@@ -56,6 +58,7 @@ pub(crate) async fn drive_to_completion(
             return outcome;
         }
         match event {
+            RuntimeEvent::TaskEvidence { evidence, .. } => outcome.task = Some(*evidence),
             RuntimeEvent::ReasoningDelta { text, .. } => outcome.reasoning.push_str(&text),
             RuntimeEvent::ApprovalRequired { ref request, .. } => {
                 outcome.denied_approvals += 1;

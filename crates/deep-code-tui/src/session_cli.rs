@@ -63,6 +63,15 @@ pub fn list() -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn handoff(id: String) -> anyhow::Result<()> {
+    let store = open_session_store();
+    let record = store.load(&SessionId::parse(&id)?)?;
+    let task = store.session_evidence(&record, &deep_code_agent::CancellationToken::new())?;
+    serde_json::to_writer_pretty(std::io::stdout().lock(), &task)?;
+    println!();
+    Ok(())
+}
+
 pub fn delete(id: String) -> anyhow::Result<()> {
     let store = open_session_store();
     let result = store.delete(&SessionId::parse(&id)?);

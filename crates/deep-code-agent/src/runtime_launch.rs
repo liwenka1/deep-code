@@ -911,7 +911,6 @@ fn prepare_resumed_session(
     let instructions = ProjectInstructions::load(&roots.primary);
     warnings.extend(instructions.warnings.iter().cloned());
     let skills = Arc::new(discover_in_workspace(&roots.primary));
-    record.set_system_prompt(runtime_system_prompt(&roots, &instructions, &skills));
     let workspace = record.workspace.clone();
     let store = match JsonSessionStore::for_pinned_workspace(&workspace) {
         Ok(store) => Some(store),
@@ -920,6 +919,15 @@ fn prepare_resumed_session(
             None
         }
     };
+    let mut prompt = runtime_system_prompt(&roots, &instructions, &skills);
+    let evidence = store
+        .as_ref()
+        .and_then(|s| s.session_evidence(&record, &CancellationToken::new()).ok())
+        .unwrap_or_else(|| crate::TaskEvidence::from_entries(&record.entries));
+    if let Some(note) = evidence.handoff_note() {
+        prompt.push_str(&format!("\n\n{note}"));
+    }
+    record.set_system_prompt(prompt);
     Ok(ResumedSession {
         record,
         store,

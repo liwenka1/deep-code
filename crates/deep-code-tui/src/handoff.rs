@@ -1,6 +1,23 @@
 //! Terminal projection of the same session evidence returned to scripts.
 use deep_code_agent::{CommandEvidence, Lang, TaskEvidence};
 
+pub(crate) fn resumed(
+    record: &deep_code_agent::SessionRecord,
+    lang: Lang,
+) -> Option<crate::history::HistoryCell> {
+    let task = TaskEvidence::from_entries(&record.entries);
+    if task.edits.is_empty()
+        && task.commands.is_empty()
+        && task.unknown_calls.is_empty()
+        && !task.limited
+    {
+        return None;
+    }
+    Some(crate::history::HistoryCell::system(render(
+        &task, lang, false,
+    )))
+}
+
 pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
     let zh = lang == Lang::Zh;
     let mut lines = Vec::new();

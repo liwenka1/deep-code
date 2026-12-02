@@ -539,6 +539,23 @@ impl AgentRuntime {
             }
 
             self.persist().await;
+            if calls
+                .iter()
+                .any(|call| super::tool_result::may_have_effects(&call.name))
+                && let Some(p) = &self.persistence
+            {
+                p.actor.flush().await;
+                if let Some(error) = self.last_save_error() {
+                    self.fail_turn(
+                        &turn_id,
+                        tx,
+                        RuntimeFailureKind::Execution,
+                        format!("could not save pending tool calls before dispatch: {error}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
             self.emit_session_updated(tx).await;
 
             match self
