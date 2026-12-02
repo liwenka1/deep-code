@@ -320,8 +320,21 @@ impl ReadFileTool {
         let total_bytes = (reached_eof
             && (params.start_byte.is_none() || start_byte == 0 || !bytes.is_empty()))
         .then_some(start_byte + bytes.len() as u64);
+        let sha256 = if start_byte == 0 && reached_eof {
+            Some(crate::workspace_policy::content_hash(&bytes))
+        } else if params.include_sha256 {
+            reader
+                .rewind()
+                .map_err(|e| ToolError::exec_failed(Self::NAME, e.to_string()))?;
+            Some(
+                crate::workspace_policy::hash_reader(&mut reader, || cancel.is_cancelled())
+                    .map_err(|e| ToolError::exec_failed(Self::NAME, e.to_string()))?,
+            )
+        } else {
+            None
+        };
         Ok(ToolOutput::text(json!({
-            "path": display, "metadata_bytes": metadata_bytes, "total_bytes": total_bytes, "total_lines": total_lines,
+            "sha256": sha256, "path": display, "metadata_bytes": metadata_bytes, "total_bytes": total_bytes, "total_lines": total_lines,
             "start_line": params.start_byte.is_none().then_some(start_line), "start_byte": start_byte,
             "max_lines": max_lines, "returned_lines": selected.len(), "returned_bytes": consumed,
             "truncated": truncated, "partial_line": partial_line,
@@ -334,6 +347,9 @@ impl ReadFileTool {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadFileParams {
+    /// Request a whole-file digest for a guarded overwrite of a larger text file.
+    #[serde(default)]
+    include_sha256: bool,
     /// Workspace-relative file path (absolute allowed only inside a granted root)
     path: String,
     /// 1-based line number, default 1; mutually exclusive with start_byte
@@ -1081,7 +1097,12 @@ impl WriteFileTool {
         let path = target.path().to_path_buf();
         // Refuse a FIFO/socket/device/dir destination before opening it: writing
         // to a FIFO blocks the thread until a reader appears, hanging the turn.
-        if let Ok(metadata) = target.no_follow_metadata() {
+        let metadata = match target.no_follow_metadata() {
+            Ok(metadata) => Some(metadata),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(write_failed(Self::NAME, &params.path, &e)),
+        };
+        if let Some(metadata) = &metadata {
             let kind = metadata.file_type();
             if kind.is_symlink() {
                 return Err(invalid(
@@ -1099,26 +1120,29 @@ impl WriteFileTool {
                 ));
             }
         }
-        // What is there now, for the diff the UI shows after the write. Read
-        // before the write and only for the record: a file that is missing is
-        // a new file, one that is unreadable or past the read cap simply gets
-        // no diff — this must never turn a writable path into a failed write.
-        let before = match target.no_follow_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
-            Ok(metadata) if metadata.len() <= MAX_FILE_BYTES => target
-                .read_bytes()
-                .ok()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-            _ => None,
+        let new_file = metadata.is_none();
+        if !new_file && params.expected_sha256.is_none() {
+            return Err(invalid(
+                Self::NAME,
+                "existing file; read_file and pass its sha256 as expected_sha256, or use apply_patch on a unique excerpt",
+            ));
+        }
+        let before = if new_file {
+            Some(String::new())
+        } else {
+            metadata
+                .filter(|m| m.len() <= MAX_FILE_BYTES)
+                .and_then(|_| target.read_to_string().ok())
         };
-        let new_file = target.no_follow_metadata().map(|_| false).unwrap_or(true);
-        target.replace(params.content.as_bytes()).map_err(|error| {
-            write_failed(Self::NAME, &self.root.relative_display(&path), &error)
-        })?;
+        target
+            .replace(params.content.as_bytes(), params.expected_sha256.as_deref())
+            .map_err(|error| {
+                write_failed(Self::NAME, &self.root.relative_display(&path), &error)
+            })?;
         let display = self.root.relative_display(&path);
         let output = ToolOutput::text(json_string(json!({
             "path": display,
-            "bytes_written": params.content.len()
+            "bytes_written": params.content.len(), "sha256": crate::workspace_policy::content_hash(params.content.as_bytes())
         })));
         Ok(match before {
             Some(before) => {
@@ -1132,6 +1156,9 @@ impl WriteFileTool {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WriteFileParams {
+    /// Required to replace an existing file. Use the sha256 returned by read_file.
+    /// Omit only when creating a new file.
+    expected_sha256: Option<String>,
     /// Workspace-relative file path (absolute allowed only inside a granted root)
     path: String,
     /// Full file contents
@@ -1147,7 +1174,7 @@ impl Tool for WriteFileTool {
     }
 
     fn description(&self) -> &str {
-        "Create or overwrite a UTF-8 file inside the workspace. Gated by the session's approval \
+        "Create a UTF-8 file, or replace one using its observed expected_sha256. Prefer apply_patch for local edits. Gated by the session's approval \
          policy: it prompts in the default tier and runs unprompted under accept_edits and above."
     }
 
@@ -1255,12 +1282,18 @@ impl ApplyPatchTool {
         // `ToolKind::WriteFile` as `write_file` and auto-approves under
         // `accept_edits`, so leaving it on the following open made the lock on
         // its twin decorative.
-        target.replace(updated.as_bytes()).map_err(|error| {
-            write_failed(Self::NAME, &self.root.relative_display(&path), &error)
-        })?;
+        target
+            .replace(
+                updated.as_bytes(),
+                Some(&crate::workspace_policy::content_hash(contents.as_bytes())),
+            )
+            .map_err(|error| {
+                write_failed(Self::NAME, &self.root.relative_display(&path), &error)
+            })?;
         Ok(ToolOutput::text(json_string(json!({
             "path": display,
             "replacements": 1,
+            "sha256": crate::workspace_policy::content_hash(updated.as_bytes()),
             "match": located.kind.label(),
         })))
         .with_details(edit_details(&display, &contents, &updated, false)))

@@ -118,24 +118,58 @@ impl SafePath {
         Ok(contents)
     }
 
-    pub(crate) fn read_bytes(&self) -> std::io::Result<Vec<u8>> {
-        let mut file = self.open_read()?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    }
-
-    pub(crate) fn replace(&self, content: &[u8]) -> std::io::Result<()> {
+    /// Check the opened object before modifying it. A create uses exclusive create,
+    /// so a file supplied by another writer after observation is preserved.
+    pub(crate) fn replace(&self, content: &[u8], expected: Option<&str>) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
         let mut options = OpenOptions::new();
         options
             .write(true)
-            .create(true)
-            .truncate(true)
             .follow(FollowSymlinks::No)
             .nonblock(true);
+        if expected.is_some() {
+            options.read(true);
+        } else {
+            options.create_new(true);
+        }
         let mut file = self.parent.open_with(&self.leaf, &options)?;
-        file.write_all(content)
+        if let Some(expected) = expected {
+            if !file.metadata()?.is_file() || hash_reader(&mut file, || false)? != expected {
+                return Err(std::io::Error::other(
+                    "file changed since observation; read_file again and reconcile the current contents",
+                ));
+            }
+            file.seek(SeekFrom::Start(0))?;
+        }
+        file.write_all(content)?;
+        file.set_len(content.len() as u64)
     }
+}
+
+pub(crate) fn content_hash(bytes: &[u8]) -> String {
+    crate::session_integrity::to_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
+pub(crate) fn hash_reader(
+    reader: &mut impl Read,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<String> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 16384];
+    loop {
+        if cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "read cancelled",
+            ));
+        }
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(crate::session_integrity::to_hex(hash.finish().as_ref()))
 }
 
 impl WorkspacePolicy {

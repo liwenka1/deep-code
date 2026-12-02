@@ -1093,7 +1093,10 @@ fn safe_path_replace_refuses_a_symlinked_leaf() {
     );
 
     let error = target
-        .replace(b"OVERWRITTEN\n")
+        .replace(
+            b"OVERWRITTEN\n",
+            Some(&crate::workspace_policy::content_hash(b"ORIGINAL\n")),
+        )
         .expect_err("a symlinked target must not be written through");
     assert_eq!(
         fs::read_to_string(&victim).unwrap(),
@@ -1191,6 +1194,7 @@ fn write_file_never_follows_a_symlink_planted_mid_write() {
         let policy = WorkspacePolicy::new(root.to_path_buf()).unwrap();
         let tool = WriteFileTool::new(policy);
         tool.write_sync(WriteFileParams {
+            expected_sha256: Some(crate::workspace_policy::content_hash(b"filler\nOLD\n")),
             path: "notes.txt".to_string(),
             content: "PWNED\n".to_string(),
         })
@@ -1880,7 +1884,7 @@ async fn write_tools_carry_the_real_diff_in_details() {
     let result = run(
         tmp.path(),
         "write_file",
-        json!({"path": "new.txt", "content": "a\nc\n"}),
+        json!({"path": "new.txt", "content": "a\nc\n", "expected_sha256": crate::workspace_policy::content_hash(b"a\nb\n")}),
     )
     .await;
     let edit = result.details.as_ref().expect("details")["edit"].clone();
@@ -1950,4 +1954,36 @@ async fn module_search_reveals_aliased_consumers_without_reading_the_namesake() 
             .iter()
             .any(|m| m["path"] == "src/receipt.mjs" && m["context_after"][0]["text"] == "item();")
     );
+}
+
+#[tokio::test]
+async fn stale_full_write_preserves_local_work_and_reopens_with_a_new_observation() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("price.js");
+    fs::write(&path, "old\n").unwrap();
+    let read = run(dir.path(), "read_file", json!({"path":"price.js"})).await;
+    let digest = serde_json::from_str::<Value>(&read.content.text()).unwrap()["sha256"].clone();
+    fs::write(&path, "local change\nold\n").unwrap();
+    for args in [
+        json!({"path":"price.js","content":"new\n","expected_sha256":digest}),
+        json!({"path":"price.js","content":"new\n"}),
+    ] {
+        let err = registry(dir.path())
+            .run_tool_call(
+                ToolCall::new("write", "write_file", args),
+                Some(ApprovalDecision::Approved),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("read_file"));
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "local change\nold\n");
+    let edit = run(
+        dir.path(),
+        "apply_patch",
+        json!({"path":"price.js","old":"old","new":"new"}),
+    )
+    .await;
+    assert_eq!(edit.status, crate::ToolResultStatus::Success);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "local change\nnew\n");
 }
