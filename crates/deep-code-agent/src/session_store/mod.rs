@@ -249,6 +249,8 @@ pub struct SessionRecord {
     /// the current record carries no grants.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_roots: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_baseline: Option<crate::WorkspaceBaseline>,
     /// Authorship tag over [`Self::extra_roots`], stamped on every save (see
     /// the `session_integrity` module). The record is a file the model can write
     /// and on resume its grants become the write boundary, so the grants must
@@ -341,6 +343,7 @@ impl SessionRecord {
             export_origin: None,
             workspace,
             extra_roots: Vec::new(),
+            workspace_baseline: None,
             extra_roots_mac: None,
             record_mac: None,
             created_at_ms: now,

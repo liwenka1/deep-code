@@ -9,7 +9,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+mod observation;
 mod view;
+pub use observation::WorkspaceBaseline;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IsolatedGitError {
@@ -34,6 +36,7 @@ pub struct GitOutput {
 /// the model, so edits to HEAD/config/index cannot replace the patch baseline.
 #[derive(Debug)]
 pub struct IsolatedGit {
+    observation: bool,
     metadata: tempfile::TempDir,
     work_tree: PathBuf,
     directory: PathBuf,
@@ -56,6 +59,10 @@ impl IsolatedGit {
     /// Use a root already approved by a live UI without resolving a replacement
     /// symlink as fresh user intent.
     pub fn new_pinned(workspace: &Path) -> Result<Self, IsolatedGitError> {
+        Self::with_limits(workspace, false)
+    }
+
+    fn with_limits(workspace: &Path, observation: bool) -> Result<Self, IsolatedGitError> {
         // System temp roots are writable by sandboxed tools. Keep the config
         // and index under the host's protected state directory instead.
         let state = crate::paths::home_dir()
@@ -66,7 +73,7 @@ impl IsolatedGit {
             })?
             .join(crate::paths::DEEP_CODE_DIR)
             .join("git");
-        Self::new_in_pinned(workspace, &state)
+        Self::build(workspace, &state, observation)
     }
 
     #[cfg(test)]
@@ -74,7 +81,16 @@ impl IsolatedGit {
         Self::new_in_pinned(&crate::paths::canonicalize(workspace)?, storage)
     }
 
+    #[cfg(test)]
     fn new_in_pinned(workspace: &Path, storage: &Path) -> Result<Self, IsolatedGitError> {
+        Self::build(workspace, storage, false)
+    }
+
+    fn build(
+        workspace: &Path,
+        storage: &Path,
+        observation: bool,
+    ) -> Result<Self, IsolatedGitError> {
         crate::pinned_dir::validate_pinned_workspace(workspace)?;
         let caller = workspace.to_path_buf();
         let physical_root = caller
@@ -147,6 +163,11 @@ impl IsolatedGit {
             ));
         }
         let index = checked(query(&top, &["ls-files", "--stage", "-z"])?)?;
+        if observation && index.iter().filter(|&&b| b == 0).take(2049).count() > 2048 {
+            return Err(IsolatedGitError::Failed(
+                "source observation exceeds 2048 paths".into(),
+            ));
+        }
         let content_config = content_config(workspace)?;
 
         // Concurrent /diff operations may create these directories together.
@@ -196,6 +217,7 @@ impl IsolatedGit {
         );
         std::fs::create_dir_all(&directory)?;
         let mut snapshot = Self {
+            observation,
             metadata,
             work_tree,
             directory,

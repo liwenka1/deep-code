@@ -71,7 +71,7 @@ pub use execution_policy::{
     ApprovalAuthority, NetworkMode, PermissionMode, RiskLevel, SafetyNote, SandboxMode,
     SharedPermissionMode, shell_command_of,
 };
-pub use git_workspace::{GitOutput, IsolatedGit, IsolatedGitError};
+pub use git_workspace::{GitOutput, IsolatedGit, IsolatedGitError, WorkspaceBaseline};
 pub use i18n::{Lang, TextId, tr, tr_with};
 // The welcome card says which AGENTS.md files were loaded and whether they
 // were cut; the launch loads them, the UI only reports.

@@ -161,6 +161,7 @@ impl AgentRuntime {
             turn_start: Arc::new(Mutex::new(())),
             checkpoints: None,
             workspace: Some(workspace.clone()),
+            workspace_baseline: record.workspace_baseline.clone(),
             boundary: None,
             compact_instructions: None,
             lsp: None,

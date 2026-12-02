@@ -5,6 +5,40 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
     let zh = lang == Lang::Zh;
     let mut lines = Vec::new();
     if full {
+        if let Some(base) = &task.baseline {
+            lines.push(format!(
+                "{} {} · tree {}",
+                if zh { "会话起点" } else { "Session start" },
+                base.head.as_deref().unwrap_or("unborn"),
+                base.tree
+            ));
+            lines.push(format!(
+                "{} {}",
+                if zh {
+                    "起点已有改动"
+                } else {
+                    "Initially dirty"
+                },
+                if base.dirty_paths.is_empty() {
+                    "∅".into()
+                } else {
+                    base.dirty_paths.join(", ")
+                }
+            ));
+            if base.paths_truncated {
+                lines.push("…".into());
+            }
+        } else {
+            lines.push(
+                if zh {
+                    "起点工作树未记录。"
+                } else {
+                    "Initial worktree unavailable."
+                }
+                .into(),
+            );
+        }
+
         lines.push(if zh { "用户要求" } else { "User requests" }.into());
         lines.extend(task.requests.iter().map(|r| format!("  {r}")));
         lines.push(
@@ -20,9 +54,13 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
                 .iter()
                 .map(|e| format!("  {} · {}", e.path, e.source.call_id)),
         );
-        lines.extend(task.commands.iter().map(|cmd| command_line(cmd, zh)));
+        lines.extend(
+            task.commands
+                .iter()
+                .map(|cmd| command_line(cmd, task.current_tree.as_deref(), zh)),
+        );
     } else if let Some(cmd) = task.latest_check().or(task.commands.last()) {
-        lines.push(command_line(cmd, zh));
+        lines.push(command_line(cmd, task.current_tree.as_deref(), zh));
     }
     if task.latest_check().is_none() {
         lines.push(
@@ -62,7 +100,7 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
     lines.join("\n")
 }
 
-fn command_line(cmd: &CommandEvidence, zh: bool) -> String {
+fn command_line(cmd: &CommandEvidence, current: Option<&str>, zh: bool) -> String {
     let mut line = format!(
         "{} · {} · {} · {}",
         if cmd.check {
@@ -79,11 +117,26 @@ fn command_line(cmd: &CommandEvidence, zh: bool) -> String {
     if let Some(code) = cmd.exit_code {
         line.push_str(&format!(" · exit {code}"));
     }
-    if cmd.later_edit {
+    if let Some(tree) = &cmd.tree_before {
+        line.push_str(&format!(
+            " · tree {}",
+            tree.chars().take(12).collect::<String>()
+        ));
+    }
+    if cmd.later_edit
+        || matches!((cmd.tree_before.as_deref(), current), (Some(a), Some(b)) if a != b)
+    {
         line.push_str(if zh {
             " · 后来有编辑，需复验"
         } else {
             " · edited afterwards; recheck"
+        });
+    }
+    if cmd.check && (cmd.tree_before.is_none() || current.is_none()) && cmd.exit_code.is_some() {
+        line.push_str(if zh {
+            " · 版本未核实"
+        } else {
+            " · source version unconfirmed"
         });
     }
     if let Some(diagnostic) = &cmd.diagnostic {

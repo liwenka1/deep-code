@@ -76,6 +76,15 @@ impl IsolatedGit {
         std::fs::remove_dir_all(&self.work_tree)?;
         std::fs::create_dir_all(&self.directory)?;
         let destination = Dir::open_ambient_dir(&self.work_tree, cap_std::ambient_authority())?;
+        if self.observation {
+            paths.retain(|path, _| !path.starts_with(".deep-code"));
+            if paths.len() > 2048 {
+                return Err(IsolatedGitError::Failed(
+                    "source observation exceeds 2048 paths".into(),
+                ));
+            }
+        }
+        let byte_limit = if self.observation { 16 } else { 512 };
         let mut copied_bytes = 0u64;
         for (relative, (old_mode, old_oid, indexed)) in paths {
             let Some((parent, name)) = source_parent(&self.source, &relative)? else {
@@ -129,10 +138,10 @@ impl IsolatedGit {
                     ));
                 }
                 copied_bytes = copied_bytes.saturating_add(opened.len());
-                if copied_bytes > 512 * 1024 * 1024 {
-                    return Err(IsolatedGitError::Failed(
-                        "Git working copy exceeds the 512 MiB copy budget".into(),
-                    ));
+                if copied_bytes > byte_limit * 1024 * 1024 {
+                    return Err(IsolatedGitError::Failed(format!(
+                        "Git working copy exceeds the {byte_limit} MiB copy budget"
+                    )));
                 }
                 let mut copy = target.create(&name)?.into_std();
                 std::io::copy(

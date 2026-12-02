@@ -219,6 +219,7 @@ pub struct AgentRuntime {
     turn_start: Arc<Mutex<()>>,
     checkpoints: Option<Arc<CheckpointStore>>,
     workspace: Option<PathBuf>,
+    workspace_baseline: Option<crate::WorkspaceBaseline>,
     /// The session's live write boundary — the same shared policy instance
     /// every fs/shell tool holds. The approval preview reads it, and a
     /// user-approved `request_write_root` widens it in place (the ONLY
@@ -308,6 +309,7 @@ impl AgentRuntime {
             turn_start: Arc::new(Mutex::new(())),
             checkpoints: None,
             workspace: None,
+            workspace_baseline: None,
             boundary: None,
             compact_instructions: None,
             lsp: None,
@@ -355,6 +357,7 @@ impl AgentRuntime {
             turn_start: Arc::new(Mutex::new(())),
             checkpoints: None,
             workspace: None,
+            workspace_baseline: None,
             boundary: None,
             compact_instructions: None,
             lsp: None,
@@ -977,7 +980,15 @@ impl AgentRuntime {
     /// tests/debugging.
     pub async fn task_evidence(&self) -> crate::TaskEvidence {
         let entries = self.state.lock().await.session.entries().to_vec();
-        crate::TaskEvidence::from_entries(&entries)
+        let mut evidence = crate::TaskEvidence::from_entries(&entries);
+        evidence.baseline = self.workspace_baseline.clone();
+        evidence.workspace = self.workspace.as_ref().map(|p| p.display().to_string());
+        if evidence.commands.iter().any(|c| c.tree_before.is_some())
+            && let Some(root) = &self.workspace
+        {
+            evidence.current_tree = crate::WorkspaceBaseline::tree(root).await;
+        }
+        evidence
     }
 
     pub async fn session_messages(&self) -> Vec<Message> {

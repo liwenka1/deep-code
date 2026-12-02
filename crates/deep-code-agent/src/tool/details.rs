@@ -49,6 +49,7 @@ pub(crate) fn compact_details(details: &Value) -> Value {
             "cwd_truncated",
             "status",
             "exit_code",
+            "tree_before",
             "duration_ms",
             "sandboxed",
             "network",

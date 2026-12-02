@@ -613,6 +613,9 @@ fn prepare_persisted_session(
         .map_err(|error| error.to_string())?;
     let mut record = SessionRecord::new(roots.primary.clone(), system_prompt)
         .with_extra_roots(roots.extras.clone());
+    if tools_enabled() {
+        record.workspace_baseline = crate::WorkspaceBaseline::capture(&roots.primary);
+    }
     store.save(&mut record).map_err(|error| error.to_string())?;
     Ok((store, record))
 }

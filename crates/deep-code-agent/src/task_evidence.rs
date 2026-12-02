@@ -11,6 +11,12 @@ use crate::{ToolResultStatus, TurnId};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<crate::WorkspaceBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_tree: Option<String>,
     /// First request followed by recent user messages, including steering.
     pub requests: Vec<String>,
     /// File operations for which a built-in editing tool recorded a write.
@@ -38,6 +44,9 @@ pub struct EditEvidence {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandEvidence {
+    /// Git-visible contents of the primary repository sampled before command launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_before: Option<String>,
     pub command: String,
     pub cwd: String,
     /// Recognized standalone test/build/lint invocation. The command itself is its scope.
@@ -137,6 +146,7 @@ impl TaskEvidence {
             _ => "unknown",
         });
         let mut observed = CommandEvidence {
+            tree_before: details["tree_before"].as_str().map(str::to_owned),
             command: truncate_chars(command, 1024),
             cwd: details["cwd"]
                 .as_str()

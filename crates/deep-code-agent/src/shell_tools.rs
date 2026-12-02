@@ -758,6 +758,13 @@ impl ShellTool {
 }
 
 /// One spill-backed buffer pair for a reserved job id.
+async fn check_tree(root: &WorkspacePolicy, cwd: &Path, command: &str) -> Option<String> {
+    if cwd.starts_with(root.root()) && crate::task_evidence::standalone_check(command) {
+        return crate::WorkspaceBaseline::tree(root.root()).await;
+    }
+    None
+}
+
 fn spill_buffers(spill_dir: &Path, job_id: &str) -> (SharedBuffer, SharedBuffer) {
     (
         SharedBuffer::with_spill(spill_dir.join(format!("{job_id}.stdout.log"))),
@@ -845,6 +852,7 @@ impl Tool for ShellTool {
 
         let started = Instant::now();
         let deadline = started + timeout;
+        let tree_before = check_tree(&self.root, &cwd, &command).await;
         let spawn_guard = self.jobs.begin_spawn().await?;
         let job_id = self.jobs.reserve_id();
         let (stdout, stderr) = spill_buffers(&self.spill_dir, &job_id);
@@ -857,6 +865,7 @@ impl Tool for ShellTool {
         self.jobs.insert_with_id(
             &job_id,
             JobState {
+                tree_before,
                 kind: JobKind::Foreground,
                 command: command.clone(),
                 cwd: self.root.relative_display(&cwd),
@@ -1083,6 +1092,7 @@ impl JobTool {
             ));
         };
 
+        let tree_before = check_tree(&self.root, &cwd, &command).await;
         let spawn_guard = self.jobs.begin_spawn().await?;
         // Tie the process lifetime to its stored `Child`: if the JobStore is
         // dropped (app exit) the OS process is killed rather than orphaned.
@@ -1126,6 +1136,7 @@ impl JobTool {
         self.jobs.insert_with_id(
             &job_id,
             JobState {
+                tree_before,
                 kind: JobKind::Background,
                 command: command.clone(),
                 cwd: self.root.relative_display(&cwd),
