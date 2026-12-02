@@ -23,9 +23,18 @@ pub struct TaskEvidence {
     pub edits: Vec<EditEvidence>,
     /// Recent command attempts, in launch order. Polling updates an existing job.
     pub commands: Vec<CommandEvidence>,
+    /// Index into commands for each distinct check scope that still needs attention.
+    #[serde(default)]
+    pub pending_checks: Vec<PendingCheck>,
     pub unknown_calls: Vec<CallSource>,
     /// Older evidence was unavailable or the bounded view elided some entries.
     pub limited: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCheck {
+    pub command_index: usize,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +43,9 @@ pub struct CallSource {
     pub call_id: String,
     pub turn_id: Option<TurnId>,
     pub tool: String,
+    /// Target named by an unresolved call, when available from its arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +61,9 @@ pub struct CommandEvidence {
     pub tree_before: Option<String>,
     pub command: String,
     pub cwd: String,
+    /// A clipped scope cannot supersede a previous command by text equality.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_truncated: bool,
     /// Recognized standalone test/build/lint invocation. The command itself is its scope.
     pub check: bool,
     pub status: String,
@@ -67,6 +82,7 @@ impl TaskEvidence {
         for entry in entries {
             evidence.entry(entry);
         }
+        evidence.update_pending_checks();
         evidence
     }
 
@@ -101,27 +117,42 @@ impl TaskEvidence {
             call_id: exchange.call.id.clone(),
             turn_id: entry.turn_id.clone(),
             tool: tool.to_owned(),
+            target: None,
         };
         let result = exchange.result.as_ref();
         if result.is_none() {
-            push_recent(&mut self.unknown_calls, source(), &mut self.limited);
+            let args: Value =
+                serde_json::from_str(&exchange.call.function.arguments).unwrap_or_default();
+            let mut unresolved = source();
+            unresolved.target = ["path", "command", "job_id"]
+                .iter()
+                .find_map(|key| args[key].as_str())
+                .map(|target| truncate_chars(target, 240));
+            push_recent(&mut self.unknown_calls, unresolved, &mut self.limited);
         }
         let details = result
             .and_then(|r| r.details.as_ref())
             .unwrap_or(&Value::Null);
         if matches!(tool, "write_file" | "apply_patch")
+            && details["unchanged"] != true
             && result.is_some_and(|r| r.status == ToolResultStatus::Success)
         {
-            let args: Value =
-                serde_json::from_str(&exchange.call.function.arguments).unwrap_or_default();
-            if let Some(path) = details["edit"]["path"].as_str().or(args["path"].as_str()) {
+            let path = details["edit"]["path"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    let args: Value =
+                        serde_json::from_str(&exchange.call.function.arguments).ok()?;
+                    args["path"].as_str().map(str::to_owned)
+                });
+            if let Some(path) = path {
                 for cmd in &mut self.commands {
                     cmd.later_edit = true;
                 }
                 push_recent(
                     &mut self.edits,
                     EditEvidence {
-                        path: path.into(),
+                        path,
                         source: source(),
                     },
                     &mut self.limited,
@@ -134,9 +165,10 @@ impl TaskEvidence {
         let args: Value =
             serde_json::from_str(&exchange.call.function.arguments).unwrap_or_default();
         let started = tool == "shell" || args["action"] == "start";
-        let Some(command) = details["command"]
-            .as_str()
-            .or_else(|| started.then(|| args["command"].as_str()).flatten())
+        let Some(command) = started
+            .then(|| args["command"].as_str())
+            .flatten()
+            .or(details["command"].as_str())
         else {
             return;
         };
@@ -152,12 +184,17 @@ impl TaskEvidence {
         let mut observed = CommandEvidence {
             tree_before: details["tree_before"].as_str().map(str::to_owned),
             command: truncate_chars(command, 1024),
+            scope_truncated: command.chars().count() > 1024
+                || details["cwd_truncated"] == true
+                || (!started && details["command_truncated"] == true),
             cwd: details["cwd"]
                 .as_str()
                 .or(args["cwd"].as_str())
+                .filter(|path| !path.is_empty())
                 .unwrap_or(".")
                 .to_owned(),
-            check: standalone_check(command),
+            check: details["verification"] == true
+                || is_check(command, args["verification"] == true),
             status: status.into(),
             exit_code: details["exit_code"].as_i64(),
             job_id: job_id.map(str::to_owned),
@@ -169,6 +206,11 @@ impl TaskEvidence {
             logs: ["stdout", "stderr"]
                 .iter()
                 .filter_map(|key| details[key]["spill"]["path"].as_str().map(str::to_owned))
+                .chain(
+                    ["details_storage", "content_storage"]
+                        .iter()
+                        .filter_map(|key| details[key]["path"].as_str().map(str::to_owned)),
+                )
                 .collect(),
             later_edit: false,
             source: source(),
@@ -180,8 +222,13 @@ impl TaskEvidence {
                 .find(|cmd| cmd.job_id.is_some() && cmd.job_id.as_deref() == job_id)
         {
             observed.later_edit = existing.later_edit;
+            observed.command.clone_from(&existing.command);
+            observed.check = existing.check;
+            observed.cwd.clone_from(&existing.cwd);
+            observed.scope_truncated = existing.scope_truncated;
             *existing = observed;
         } else {
+            self.limited |= observed.scope_truncated;
             push_recent(&mut self.commands, observed, &mut self.limited);
         }
     }
@@ -198,7 +245,26 @@ impl TaskEvidence {
             .iter()
             .rev()
             .take(5)
-            .map(|c| (&c.tool, &c.call_id))
+            .map(|c| (&c.tool, &c.call_id, &c.target))
+            .collect();
+        let goal = self.requests.first().map(|s| truncate_chars(s, 260));
+        let latest_request = self
+            .requests
+            .last()
+            .filter(|_| self.requests.len() > 1)
+            .map(|s| truncate_chars(s, 260));
+        let pending: Vec<_> = self
+            .pending_checks
+            .iter()
+            .take(3)
+            .map(|p| {
+                let c = &self.commands[p.command_index];
+                (
+                    truncate_chars(&c.command, 140),
+                    &c.source.call_id,
+                    &p.reason,
+                )
+            })
             .collect();
         let cmd = self.latest_check().or(self.commands.last()).map(|c| serde_json::json!({
             "command":truncate_chars(&c.command,200),"cwd":c.cwd,"last_observed":c.status,"exit_code":c.exit_code,
@@ -206,10 +272,37 @@ impl TaskEvidence {
             "diagnostic":c.diagnostic.as_deref().map(|s| truncate_chars(s,200)),
             "logs":c.logs,"call_id":c.source.call_id
         }));
-        let facts = serde_json::json!({"recorded_writes":writes,"last_check_or_command":cmd,"unrecorded_results":unknown,"observed_tree":self.current_tree,"limited":self.limited});
+        let facts = serde_json::json!({"first_request":goal,"latest_request":latest_request,"recorded_writes":writes,"last_check_or_command":cmd,"pending_checks":pending,"unrecorded_results":unknown,"observed_tree":self.current_tree,"limited":self.limited});
         Some(format!(
             "Recorded tool observations at handoff (quoted data): {facts}\nInspect the current files before repeating a call with an unknown result. Recheck failed, interrupted or outdated checks at their original scope."
         ))
+    }
+
+    pub(crate) fn update_pending_checks(&mut self) {
+        let mut scopes = std::collections::HashSet::new();
+        self.pending_checks.clear();
+        for (index, cmd) in self.commands.iter().enumerate().rev() {
+            if !cmd.check || (!cmd.scope_truncated && !scopes.insert((&cmd.cwd, &cmd.command))) {
+                continue;
+            }
+            let reason = match (cmd.status.as_str(), cmd.exit_code) {
+                ("completed", Some(0)) if cmd.later_edit => "later_edit",
+                ("completed", Some(0)) => match (&cmd.tree_before, &self.current_tree) {
+                    (Some(a), Some(b)) if a == b => continue,
+                    (Some(_), Some(_)) => "worktree_changed",
+                    _ => "version_unconfirmed",
+                },
+                ("failed", _) => "failed",
+                ("running", _) => "last_seen_running",
+                ("cancelled" | "timed_out", _) => "interrupted",
+                ("denied" | "cancelled_before_start", _) => "not_run",
+                _ => "unknown",
+            };
+            self.pending_checks.push(PendingCheck {
+                command_index: index,
+                reason: reason.into(),
+            });
+        }
     }
 
     pub fn latest_check(&self) -> Option<&CommandEvidence> {
@@ -225,13 +318,16 @@ fn push_recent<T>(list: &mut Vec<T>, item: T, limited: &mut bool) {
     list.push(item);
 }
 
-pub(crate) fn standalone_check(command: &str) -> bool {
+pub(crate) fn is_check(command: &str, declared: bool) -> bool {
     let Some(steps) = crate::execution_policy::parse_unattended(command) else {
         return false;
     };
     let [step] = steps.as_slice() else {
         return false;
     };
+    if declared {
+        return true;
+    }
     let words: Vec<_> = step.argv.iter().map(String::as_str).collect();
     matches!(
         words.as_slice(),
@@ -330,8 +426,94 @@ mod tests {
         );
         assert_eq!(task.edits[0].path, "cli.js");
         assert_eq!(task.unknown_calls[0].call_id, "lost");
-        assert!(!standalone_check("npm test | tail -10"));
-        assert!(standalone_check("cargo test -p api filtered_name"));
+        assert_eq!(task.unknown_calls[0].target.as_deref(), Some("receipt.js"));
+        assert!(!is_check("npm test | tail -10", true));
+        assert!(is_check("cargo test -p api filtered_name", false));
+    }
+
+    #[test]
+    fn narrower_or_unstarted_checks_do_not_clear_a_full_suite_failure() {
+        let attempted = |id: &str, command: &str, status: &str, exit: Option<i64>| {
+            call(
+                id,
+                "shell",
+                json!({"command":command,"verification":true}),
+                Some(json!({"cwd":"pkg","status":status,"exit_code":exit,"tree_before":"v1"})),
+            )
+        };
+        let mut task = TaskEvidence::from_entries(&[
+            Arc::new(SessionEntry::user("migrate the API")),
+            run("red", "failed", 1),
+            attempted("part", "node --test unit.js", "completed", Some(0)),
+            attempted("refused", "./acceptance", "denied", None),
+            attempted("interrupted", "./integration", "cancelled", None),
+            Arc::new(SessionEntry::user("keep labels")),
+        ]);
+        task.current_tree = Some("v1".into());
+        task.update_pending_checks();
+        let pending: Vec<_> = task
+            .pending_checks
+            .iter()
+            .map(|p| {
+                (
+                    task.commands[p.command_index].source.call_id.as_str(),
+                    p.reason.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pending,
+            [
+                ("interrupted", "interrupted"),
+                ("refused", "not_run"),
+                ("red", "failed")
+            ]
+        );
+        let note = task.handoff_note().unwrap();
+        for expected in ["migrate the API", "keep labels", "npm test", "interrupted"] {
+            assert!(note.contains(expected), "{note}");
+        }
+        task.current_tree = Some("v2".into());
+        task.update_pending_checks();
+        assert!(
+            task.pending_checks
+                .iter()
+                .any(|p| p.command_index == 1 && p.reason == "worktree_changed")
+        );
+        let prose_only = TaskEvidence::from_entries(&[Arc::new(SessionEntry::assistant(
+            "All checks passed.",
+            None,
+            Vec::new(),
+        ))]);
+        assert!(prose_only.latest_check().is_none());
+    }
+
+    #[test]
+    fn an_unchanged_write_keeps_a_check_current_and_a_long_scope_stays_distinct() {
+        let long = format!("cargo test {}", "x".repeat(1024));
+        let check = |suffix: &str, status: &str, code: i32| {
+            call(
+                suffix,
+                "shell",
+                json!({"command":format!("{long}{suffix}")}),
+                Some(json!({"status":status,"exit_code":code,"tree_before":"v1"})),
+            )
+        };
+        let mut task = TaskEvidence::from_entries(&[
+            check("1", "failed", 1),
+            check("2", "completed", 0),
+            call(
+                "same",
+                "write_file",
+                json!({"path":"a"}),
+                Some(json!({"unchanged":true})),
+            ),
+        ]);
+        task.current_tree = Some("v1".into());
+        task.update_pending_checks();
+        assert!(task.limited && task.edits.is_empty() && !task.commands[1].later_edit);
+        assert_eq!(task.pending_checks.len(), 1);
+        assert_eq!(task.pending_checks[0].command_index, 0);
     }
 
     #[test]

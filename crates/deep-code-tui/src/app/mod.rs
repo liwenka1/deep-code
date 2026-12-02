@@ -298,6 +298,7 @@ pub struct App {
     /// and applied together when the second Enter is pressed.
     pub(crate) model_picker: Option<ModelPicker>,
     session_scan: Option<session::PendingSessionScan>,
+    handoff_scan: Option<crate::session_scan::SessionScan<deep_code_agent::TaskEvidence>>,
     restore_scan: Option<crate::session_scan::SessionScan<session::RestoreRead>>,
     session_switch: Option<session::PendingSessionSwitch>,
     session_cleanup: Vec<crate::session_switch::SessionCleanup>,
@@ -1025,6 +1026,7 @@ impl App {
             restore_reader: None,
             model_picker: None,
             session_scan: None,
+            handoff_scan: None,
             restore_scan: None,
             session_switch: None,
             session_cleanup: Vec::new(),

@@ -266,6 +266,7 @@ impl JsonSessionStore {
         if task.commands.iter().any(|c| c.tree_before.is_some()) {
             task.current_tree = crate::WorkspaceBaseline::sample_tree(&self.workspace);
         }
+        task.update_pending_checks();
         Ok(task)
     }
 
@@ -315,6 +316,7 @@ impl JsonSessionStore {
             }
         }
         fold(entries);
+        evidence.update_pending_checks();
         Ok(evidence)
     }
 

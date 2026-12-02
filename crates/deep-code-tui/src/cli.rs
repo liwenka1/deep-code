@@ -1001,6 +1001,7 @@ fn print_session_usage() {
     eprintln!("  {prog} session list");
     eprintln!("  {prog} session resume <session_id>");
     eprintln!("  {prog} session export <session_id>");
+    eprintln!("  {prog} session handoff <session_id>");
     eprintln!("  {prog} -c            # continue the latest session");
     eprintln!("  {prog} -r            # pick a session to resume");
 }

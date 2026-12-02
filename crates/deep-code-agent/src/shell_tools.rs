@@ -758,8 +758,8 @@ impl ShellTool {
 }
 
 /// One spill-backed buffer pair for a reserved job id.
-async fn check_tree(root: &WorkspacePolicy, cwd: &Path, command: &str) -> Option<String> {
-    if cwd.starts_with(root.root()) && crate::task_evidence::standalone_check(command) {
+async fn check_tree(root: &WorkspacePolicy, cwd: &Path, check: bool) -> Option<String> {
+    if check && cwd.starts_with(root.root()) {
         return crate::WorkspaceBaseline::tree(root.root()).await;
     }
     None
@@ -775,6 +775,9 @@ fn spill_buffers(spill_dir: &Path, job_id: &str) -> (SharedBuffer, SharedBuffer)
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ShellParams {
+    /// Mark a standalone custom test or validation command for the handoff.
+    #[serde(default)]
+    verification: bool,
     /// Shell command to execute
     command: String,
     /// Optional workspace-relative working directory (absolute allowed only inside a granted root)
@@ -852,7 +855,11 @@ impl Tool for ShellTool {
 
         let started = Instant::now();
         let deadline = started + timeout;
-        let tree_before = check_tree(&self.root, &cwd, &command).await;
+        let verification = crate::task_evidence::is_check(&command, params.verification);
+        let tree_before = check_tree(&self.root, &cwd, verification).await;
+        if cx.cancel_token().is_cancelled() {
+            return Err(invalid(Self::NAME, "cancelled before process launch"));
+        }
         let spawn_guard = self.jobs.begin_spawn().await?;
         let job_id = self.jobs.reserve_id();
         let (stdout, stderr) = spill_buffers(&self.spill_dir, &job_id);
@@ -865,6 +872,7 @@ impl Tool for ShellTool {
         self.jobs.insert_with_id(
             &job_id,
             JobState {
+                verification,
                 tree_before,
                 kind: JobKind::Foreground,
                 command: command.clone(),
@@ -1092,7 +1100,11 @@ impl JobTool {
             ));
         };
 
-        let tree_before = check_tree(&self.root, &cwd, &command).await;
+        let verification = crate::task_evidence::is_check(&command, params.verification);
+        let tree_before = check_tree(&self.root, &cwd, verification).await;
+        if cx.cancel_token().is_cancelled() {
+            return Err(invalid(Self::NAME, "cancelled before process launch"));
+        }
         let spawn_guard = self.jobs.begin_spawn().await?;
         // Tie the process lifetime to its stored `Child`: if the JobStore is
         // dropped (app exit) the OS process is killed rather than orphaned.
@@ -1136,6 +1148,7 @@ impl JobTool {
         self.jobs.insert_with_id(
             &job_id,
             JobState {
+                verification,
                 tree_before,
                 kind: JobKind::Background,
                 command: command.clone(),
@@ -1292,6 +1305,9 @@ impl JobStream {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct JobParams {
+    /// On start, mark a standalone custom check for the handoff.
+    #[serde(default)]
+    verification: bool,
     /// start launches; status/tail inspect; cancel kills; input writes bytes; close_stdin sends EOF
     action: JobAction,
     /// Shell command to launch (required for action=start)

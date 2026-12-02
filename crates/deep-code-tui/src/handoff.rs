@@ -74,10 +74,29 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
         lines.extend(
             task.commands
                 .iter()
-                .map(|cmd| command_line(cmd, task.current_tree.as_deref(), zh)),
+                .map(|cmd| command_line(cmd, task.current_tree.as_deref(), zh, true)),
         );
     } else if let Some(cmd) = task.latest_check().or(task.commands.last()) {
-        lines.push(command_line(cmd, task.current_tree.as_deref(), zh));
+        lines.push(command_line(cmd, task.current_tree.as_deref(), zh, false));
+    }
+    if !task.pending_checks.is_empty() {
+        lines.push(
+            if zh {
+                "待核实的检查范围"
+            } else {
+                "Checks needing follow-up"
+            }
+            .into(),
+        );
+        for pending in &task.pending_checks {
+            let cmd = &task.commands[pending.command_index];
+            lines.push(format!(
+                "  {} · {} · {}",
+                cmd.cwd,
+                cmd.command,
+                follow_up(&pending.reason, zh)
+            ));
+        }
     }
     if task.latest_check().is_none() {
         lines.push(
@@ -91,14 +110,15 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
     }
     for call in &task.unknown_calls {
         lines.push(format!(
-            "{} · {} {}",
+            "{} · {} {} · {}",
             if zh {
                 "结果未知，先核实工作区再重试"
             } else {
                 "Outcome unknown; inspect workspace before retry"
             },
             call.tool,
-            call.call_id
+            call.call_id,
+            call.target.as_deref().unwrap_or("?")
         ));
     }
     if task.limited {
@@ -117,7 +137,26 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
     lines.join("\n")
 }
 
-fn command_line(cmd: &CommandEvidence, current: Option<&str>, zh: bool) -> String {
+fn follow_up(reason: &str, zh: bool) -> &str {
+    match reason {
+        "failed" if zh => "查看失败行，修复后重跑",
+        "failed" => "inspect the failure and rerun",
+        "not_run" if zh => "未启动，核对执行条件",
+        "not_run" => "did not start; check execution conditions",
+        "interrupted" if zh => "已中断，需重跑",
+        "interrupted" => "interrupted; rerun",
+        "last_seen_running" if zh => "上次仍在运行，核实作业状态",
+        "last_seen_running" => "last seen running; inspect job",
+        "later_edit" | "worktree_changed" if zh => "工作区有后续改动，需复验",
+        "later_edit" | "worktree_changed" => "workspace changed; rerun",
+        "version_unconfirmed" if zh => "版本未核实，确认当前工作区",
+        "version_unconfirmed" => "inspect current source version",
+        _ if zh => "结果未知，先核实执行记录",
+        _ => "inspect the original exchange",
+    }
+}
+
+fn command_line(cmd: &CommandEvidence, current: Option<&str>, zh: bool, full: bool) -> String {
     let mut line = format!(
         "{} · {} · {} · {}",
         if cmd.check {
@@ -133,6 +172,9 @@ fn command_line(cmd: &CommandEvidence, current: Option<&str>, zh: bool) -> Strin
     );
     if let Some(code) = cmd.exit_code {
         line.push_str(&format!(" · exit {code}"));
+    }
+    if full {
+        line.push_str(&format!(" · call {}", cmd.source.call_id));
     }
     if let Some(tree) = &cmd.tree_before {
         line.push_str(&format!(

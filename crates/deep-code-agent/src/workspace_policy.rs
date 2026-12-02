@@ -142,7 +142,13 @@ impl SafePath {
             file.seek(SeekFrom::Start(0))?;
         }
         file.write_all(content)?;
-        file.set_len(content.len() as u64)
+        file.set_len(content.len() as u64)?;
+        if !crate::pinned_dir::same_file(&file.metadata()?, &self.no_follow_metadata()?) {
+            return Err(std::io::Error::other(
+                "destination replaced during write; inspect current path before retrying",
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -155,7 +155,7 @@ deepcode -p "..." --output-format stream-json    # NDJSON 逐事件,与 serve �
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `status` | string | `finished` / `incomplete` / `cancelled` / `timeout` / `error`——唯一该拿来分支的字段 |
+| `status` | string | `finished` / `incomplete` / `cancelled` / `timeout` / `error`。用它判断轮次怎样结束 |
 | `task` | object | 会话用户要求、编辑和实际命令记录。命令范围、状态、退出码、后续编辑和原记录位置独立于轮次状态。 |
 | `result` | string | 答案;`status` 不是 `finished` 时为空 |
 | `reasoning` | string | 本轮的思考文本,模型没输出时为空 |
@@ -171,6 +171,18 @@ deepcode -p "..." --output-format stream-json    # NDJSON 逐事件,与 serve �
 - **`denied_approvals > 0` 不是"答案不好"**:有工具因为没人在场批准而被拒绝,重试会以同样方式失败——要么放宽 `--permission-mode` / `approval.auto_allow`,要么把这个拒绝报出去。
 - **spawn 时关掉 stdin**——见上一条:继承但空闲的管道在 macOS/Linux 上白等 2 秒,在 Windows 上挂住。
 - `telemetry` 也会跟着输出,但那是诊断用的 blob,不属于这份契约。
+
+#### 跨日交接与验证
+
+在 TUI 输入 `/handoff`，或在同一工作区运行 `deepcode session handoff <session_id>` 读取 JSON。这两个入口都能读取压缩归档。无头输出的 `task` 和服务事件 `task.evidence` 使用相同结构。历史会话按原记录读取，缺失的起点和版本以未知表示。
+
+- `requests` 保留原始目标和近期补充。`baseline.dirty_paths` 记录会话建立时已经存在的改动。`edits` 记录文件工具观察到的实际写入，附带原工具调用 ID。终端中的 `/diff` 仍展示工作区相对 HEAD 的总差异。外部编辑和 shell 写入可能也在其中。
+- `commands` 记录命令、目录、最后观察到的进程状态和退出码。`diagnostic` 包含失败摘录，`logs` 给出已落盘的输出路径。`source.call_id` 可在 `session export` 定位原始回执。工具能用 `verification: true` 标记自定义独立检查，带管道的命令只记录其实际退出状态。
+- `pending_checks` 通过 `command_index` 指向待核实的检查。完整测试失败后，即使另一个较小范围的命令通过，完整测试仍在这里。同一目录和命令的复验会更新该范围。无检查时 `commands` 中没有 `check: true`。检查通过仅能证明所列命令当时成功。
+- 普通 Git 主根内的独立检查会在启动前采样工作树 `tree_before`，交接时可与 `current_tree` 比较。采样最多覆盖 2048 个路径和 16 MiB 的文件内容，排除 Git 忽略的未跟踪文件和 `.deep-code`。其他写根和缺少版本记录的命令保留实际执行结果。摘要列出最近 32 次命令和写入，`limited` 表示可见证据受限。
+- 对 `unknown_calls`，先核实所列目标、当前差异或命令产物，再决定是否补做。更新已有文件可以使用精确补丁，或将 `read_file` 返回的 `sha256` 作为 `write_file.expected_sha256`。较大的文件可在读取时指定 `include_sha256: true`。
+
+本地有一个可以亲手操作的跨文件任务。见 [测试指南](./TESTING.md#跨文件任务复演)。
 
 想让你写集成的那个 agent 也知道这些,把下面这段粘进它读的指令文件(`AGENTS.md`、`.cursor/rules` 等):
 

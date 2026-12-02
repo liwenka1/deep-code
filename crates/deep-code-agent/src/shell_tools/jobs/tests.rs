@@ -962,6 +962,7 @@ fn a_diagnostic_displaced_from_the_tail_still_appears_once() {
 
 fn plain_job(stdout: SharedBuffer) -> JobState {
     JobState {
+        verification: false,
         tree_before: None,
         kind: JobKind::Foreground,
         command: "cargo test".to_string(),
@@ -997,6 +998,7 @@ async fn insert_after_shutdown_kills_the_late_child() {
             .unwrap()
     };
     let running = |child: tokio::process::Child| JobState {
+        verification: false,
         tree_before: None,
         kind: JobKind::Background,
         status: JobStatus::Running,
@@ -1051,6 +1053,7 @@ async fn completed_background_leader_cannot_leave_a_writer_after_restore_opens()
     jobs.insert_with_id(
         &id,
         JobState {
+            verification: false,
             tree_before: None,
             kind: JobKind::Background,
             status: JobStatus::Running,
@@ -1170,6 +1173,7 @@ fn finished_job(status: JobStatus, sandboxed: bool, stderr_text: &str) -> JobSta
     let stderr = SharedBuffer::default();
     stderr.push(stderr_text.as_bytes());
     JobState {
+        verification: false,
         tree_before: None,
         kind: JobKind::Foreground,
         command: "printf x > /outside/f".to_string(),
@@ -1398,6 +1402,7 @@ async fn checkpoint_restore_refuses_an_idle_turn_with_a_background_writer() {
     jobs.insert_with_id(
         &job_id,
         JobState {
+            verification: false,
             tree_before: None,
             kind: JobKind::Background,
             status: JobStatus::Running,

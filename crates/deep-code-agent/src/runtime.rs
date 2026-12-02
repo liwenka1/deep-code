@@ -976,19 +976,31 @@ impl AgentRuntime {
         rx
     }
 
-    /// Snapshot the current wire-derived message history. Mostly for
-    /// tests/debugging.
+    /// Session observations and the current primary Git tree when available.
     pub async fn task_evidence(&self) -> crate::TaskEvidence {
-        let mut evidence = self.recorded_task_evidence().await;
-        if evidence.commands.iter().any(|c| c.tree_before.is_some())
+        self.task_evidence_cancellable(&CancellationToken::new())
+            .await
+    }
+
+    pub async fn task_evidence_cancellable(
+        &self,
+        cancel: &CancellationToken,
+    ) -> crate::TaskEvidence {
+        let mut evidence = self.recorded_task_evidence(cancel).await;
+        if !cancel.is_cancelled()
+            && evidence.commands.iter().any(|c| c.tree_before.is_some())
             && let Some(root) = &self.workspace
         {
             evidence.current_tree = crate::WorkspaceBaseline::tree(root).await;
         }
+        evidence.update_pending_checks();
         evidence
     }
 
-    pub(super) async fn recorded_task_evidence(&self) -> crate::TaskEvidence {
+    pub(super) async fn recorded_task_evidence(
+        &self,
+        cancel: &CancellationToken,
+    ) -> crate::TaskEvidence {
         let entries = self.state.lock().await.session.entries().to_vec();
         let archived = entries.iter().any(|e| {
             matches!(
@@ -1006,13 +1018,12 @@ impl AgentRuntime {
             .filter(|_| archived);
         let mut evidence = if let Some(store) = store {
             let source = entries.clone();
-            tokio::task::spawn_blocking(move || {
-                store.task_evidence(&source, &CancellationToken::new())
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_else(|| crate::TaskEvidence::from_entries(&entries))
+            let cancel = cancel.clone();
+            tokio::task::spawn_blocking(move || store.task_evidence(&source, &cancel))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_else(|| crate::TaskEvidence::from_entries(&entries))
         } else {
             crate::TaskEvidence::from_entries(&entries)
         };

@@ -95,15 +95,7 @@ impl App {
                 true
             }
             "/handoff" => {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let evidence = tokio::task::block_in_place(|| {
-                        handle.block_on(self.runtime.task_evidence())
-                    });
-                    self.history
-                        .push(HistoryCell::system(crate::handoff::render(
-                            &evidence, self.lang, true,
-                        )));
-                }
+                self.show_handoff();
                 true
             }
             "/sessions" => {

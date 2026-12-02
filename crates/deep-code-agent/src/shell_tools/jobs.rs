@@ -244,6 +244,7 @@ fn job_sequence(id: &str) -> u64 {
 
 #[derive(Debug)]
 pub(super) struct JobState {
+    pub(super) verification: bool,
     pub(super) tree_before: Option<String>,
     pub(super) kind: JobKind,
     pub(super) command: String,
@@ -281,6 +282,8 @@ pub(super) struct JobState {
 /// One captured view of process state, shared by model and UI projections.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct ExecutionSnapshot {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) verification: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) tree_before: Option<String>,
     pub(super) job_id: String,
@@ -339,6 +342,7 @@ pub(super) struct OutputPage {
 impl ExecutionSnapshot {
     pub(super) fn capture(job_id: &str, job: &JobState, max_chars: usize) -> Self {
         Self {
+            verification: job.verification,
             tree_before: job.tree_before.clone(),
             job_id: job_id.to_string(),
             kind: job.kind,

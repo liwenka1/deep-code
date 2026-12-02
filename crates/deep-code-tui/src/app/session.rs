@@ -199,6 +199,7 @@ impl App {
 
     async fn stop_current_runtime(&mut self) {
         self.session_scan = None;
+        self.handoff_scan = None;
         self.restore_scan = None;
         self.restore_picker = None;
         self.restore_reader = None;
@@ -671,7 +672,32 @@ impl App {
         }
     }
 
+    pub(crate) fn show_handoff(&mut self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        match crate::session_scan::SessionScan::spawn(move |cancel| {
+            Ok(handle.block_on(runtime.task_evidence_cancellable(&cancel)))
+        }) {
+            Ok(scan) => {
+                self.handoff_scan = Some(scan);
+                self.status = if self.lang == Lang::Zh {
+                    "正在读取交接记录…"
+                } else {
+                    "Reading task evidence…"
+                }
+                .into();
+            }
+            Err(error) => self.record_error(error.to_string()),
+        }
+    }
+
     pub(crate) fn cancel_session_scan(&mut self) -> bool {
+        if self.handoff_scan.take().is_some() {
+            self.status.clear();
+            return true;
+        }
         let scan = self.session_scan.take();
         let switch = self.session_switch.take();
         let restore = self.restore_scan.take();
@@ -838,6 +864,23 @@ impl App {
     pub(crate) fn poll_session_scan(&mut self) -> bool {
         let cleanup_changed = self.poll_session_cleanup();
         if self.poll_session_switch() {
+            return true;
+        }
+        if let Some(result) = self
+            .handoff_scan
+            .as_mut()
+            .and_then(|scan| scan.try_result())
+        {
+            self.handoff_scan = None;
+            self.status.clear();
+            match result {
+                Ok(task) => self
+                    .history
+                    .push(HistoryCell::system(crate::handoff::render(
+                        &task, self.lang, true,
+                    ))),
+                Err(error) => self.record_error(error.to_string()),
+            }
             return true;
         }
         if let Some(result) = self
@@ -1189,6 +1232,7 @@ impl App {
     }
 
     fn finish_session_switch(&mut self, effective_record: Option<&SessionRecord>) {
+        self.handoff_scan = None;
         self.history.clear();
         self.save_error_notified = false;
         self.active_turn = None;

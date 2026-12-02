@@ -153,8 +153,8 @@ deepcode -p "..." --output-format stream-json    # NDJSON, same envelopes as the
 
 | field | type | notes |
 | --- | --- | --- |
-| `status` | string | `finished` / `incomplete` / `cancelled` / `timeout` / `error` — the field to branch on |
-| `task` | object | Session requests, observed edits and command attempts with scope, process status, exit code, later edits and transcript source. Also available as `task.evidence` on successful turns. |
+| `status` | string | `finished` / `incomplete` / `cancelled` / `timeout` / `error` — turn lifecycle |
+| `task` | object | Session requests, observed edits and command attempts with scope, process status, exit code, later edits and transcript source. Streamed as `task.evidence` before the terminal event when available. |
 | `result` | string | the answer; empty unless `status` is `finished` |
 | `reasoning` | string | the turn's reasoning text, empty when the model emitted none |
 | `error` | string (optional) | present exactly when `status` is not `finished` |
@@ -163,6 +163,8 @@ deepcode -p "..." --output-format stream-json    # NDJSON, same envelopes as the
 | `duration_ms` | number | wall clock for the turn |
 | `cost` | object (optional) | `{ usd, cny }` |
 | `usage` | object (optional) | token counts |
+
+Use `/handoff` in the terminal or `deepcode session handoff <session_id>` in the same workspace to recover the original requests and tool evidence across compactions. The `baseline.dirty_paths` field lists changes present at session start. Each recorded file write and command points back to its tool call in `session export`. A check records the exact command and directory, process status, exit code, failure excerpt and available log paths. Compare `tree_before` with `current_tree` for ordinary primary Git workspaces. Missing tree IDs mean the source version is unknown. Each `pending_checks[].command_index` identifies a check scope requiring follow-up. Inspect the target of an `unknown_calls` entry before repeating it.
 
 - **Decide by `status`, not by the exit code.** A cancelled turn exits `1`, not `124`: the exit code says how the process ended, `status` says what happened to the turn. The codes are listed in the headless section above.
 - **Never use `-c` in a wrapper.** It means "the latest session in *this workspace*", so two calls racing on it adopt each other's thread. Start with `--new` (the default), keep `session_id`, continue with `--resume <id>`.

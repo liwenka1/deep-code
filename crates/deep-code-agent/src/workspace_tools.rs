@@ -1093,7 +1093,11 @@ impl WriteFileTool {
         // `prepare_`, not `resolve_`: execution is the one place allowed to
         // create missing parent directories — preview/approval resolve the
         // same path side-effect-free.
-        let target = self.root.prepare_write_target(&params.path, Self::NAME)?;
+        let target = if params.expected_sha256.is_some() {
+            self.root.open_existing(&params.path, Self::NAME)?
+        } else {
+            self.root.prepare_write_target(&params.path, Self::NAME)?
+        };
         let path = target.path().to_path_buf();
         // Refuse a FIFO/socket/device/dir destination before opening it: writing
         // to a FIFO blocks the thread until a reader appears, hanging the turn.
@@ -1121,6 +1125,17 @@ impl WriteFileTool {
             }
         }
         let new_file = metadata.is_none();
+        let digest = crate::workspace_policy::content_hash(params.content.as_bytes());
+        if metadata
+            .as_ref()
+            .is_some_and(|m| m.len() == params.content.len() as u64)
+            && let Ok(mut file) = target.open_read()
+            && crate::workspace_policy::hash_reader(&mut file, || false)
+                .is_ok_and(|hash| hash == digest)
+        {
+            // A retry can observe the already achieved state without claiming a write.
+            return Ok(ToolOutput::text(json_string(json!({"path":self.root.relative_display(&path), "bytes_written":0, "unchanged":true}))).with_details(json!({"unchanged":true})));
+        }
         if !new_file && params.expected_sha256.is_none() {
             return Err(invalid(
                 Self::NAME,
@@ -1142,7 +1157,7 @@ impl WriteFileTool {
         let display = self.root.relative_display(&path);
         let output = ToolOutput::text(json_string(json!({
             "path": display,
-            "bytes_written": params.content.len(), "sha256": crate::workspace_policy::content_hash(params.content.as_bytes())
+            "bytes_written": params.content.len(), "sha256": digest
         })));
         Ok(match before {
             Some(before) => {
@@ -1293,7 +1308,6 @@ impl ApplyPatchTool {
         Ok(ToolOutput::text(json_string(json!({
             "path": display,
             "replacements": 1,
-            "sha256": crate::workspace_policy::content_hash(updated.as_bytes()),
             "match": located.kind.label(),
         })))
         .with_details(edit_details(&display, &contents, &updated, false)))

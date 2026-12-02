@@ -478,7 +478,9 @@ impl AgentRuntime {
     ) {
         let mut message =
             crate::error::redact_api_key(self.config.api_key.as_deref(), message, false);
-        let evidence = self.recorded_task_evidence().await;
+        let evidence = self
+            .recorded_task_evidence(&tokio_util::sync::CancellationToken::new())
+            .await;
         let Some(closed) = self.close_turn(turn_id, Some(&message)).await else {
             return;
         };

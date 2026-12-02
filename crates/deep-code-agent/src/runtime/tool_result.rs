@@ -463,7 +463,9 @@ impl AgentRuntime {
         turn_id: &TurnId,
         tx: &mpsc::UnboundedSender<RuntimeEvent>,
     ) {
-        let evidence = self.recorded_task_evidence().await;
+        let evidence = self
+            .recorded_task_evidence(&tokio_util::sync::CancellationToken::new())
+            .await;
         self.finish_turn(turn_id).await;
         emit(
             tx,
@@ -546,7 +548,11 @@ impl AgentRuntime {
                 record_boundary_denial(&mut state, call, &result);
             }
         }
-        if may_have_effects(&call.name)
+        if !result
+            .details
+            .as_ref()
+            .is_some_and(|d| d["unchanged"] == true)
+            && may_have_effects(&call.name)
             && let Some(p) = &self.persistence
         {
             self.persist().await;

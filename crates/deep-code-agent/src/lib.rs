@@ -38,7 +38,7 @@ mod subagent;
 mod task_evidence;
 #[cfg(test)]
 mod test_symlinks;
-pub use task_evidence::{CallSource, CommandEvidence, EditEvidence, TaskEvidence};
+pub use task_evidence::{CallSource, CommandEvidence, EditEvidence, PendingCheck, TaskEvidence};
 mod text_sanitize;
 mod text_util;
 mod todo_tool;

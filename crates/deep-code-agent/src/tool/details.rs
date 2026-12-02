@@ -50,6 +50,7 @@ pub(crate) fn compact_details(details: &Value) -> Value {
             "status",
             "exit_code",
             "tree_before",
+            "verification",
             "duration_ms",
             "sandboxed",
             "network",
