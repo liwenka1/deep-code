@@ -31,6 +31,23 @@ CI 配置见 [.github/workflows/ci.yml](./.github/workflows/ci.yml)。
 避免将匹配零项当作验证通过。具体回归场景以对应模块的测试源码为准。
 SWE-bench 的运行、归档和官方评分见 [Eval 使用说明](./crates/deep-code-eval/README.md)。
 
+## 跨文件任务复演
+
+在有 Git、Python 3、Node.js 和 npm 的本机运行。工作区和专用配置都创建在临时目录。
+
+```sh
+cargo build --locked -p deep-code-tui
+python3 scripts/task-demo.py
+python3 scripts/task-demo.py --replay
+python3 scripts/task-demo.py --control
+```
+
+交互模式打开真正的 TUI。按终端给出的三句话提交迁移目标、在运行中补充保留标签和注释的要求，再于重开后提交修正指令。第一次看到失败后输入 `/handoff`，连续按两次 Ctrl+C，脚本会重新打开同一会话。自动模式在三个进程中复演，核对压缩、原话、启动时的脏文件、三次写入、两次测试的退出码和工作树版本，再独立运行四个 Node 测试。两种模式使用固定本地模型响应和真实工具，临时配置在接受文件编辑的基础上预授权 shell/job，命令沙箱关闭联网。
+
+用 `python3 scripts/task-demo.py --fixture <尚不存在的路径>` 可以单独创建相同初始提交，终端会打印两轮原始提示。进入工作区后用自己的 DeepSeek 配置发送这两条提示，可测模型自主定位、编辑和成本。对比时保持工具授权一致。
+
+`--control` 模式让模拟模型在真实 `npm test` 返回后固定回答 Done，在红、绿工作区各执行一次并保存原始 NDJSON。加 `--binary <旧版本可执行文件>` 就能在相同授权下对比旧版和当前版的工具回执、轮次状态及最终报告。
+
 ## 真实服务验证
 
 独立的 [Real services (canary)](./.github/workflows/service-canary.yml) 工作流每周运行，
