@@ -1905,3 +1905,49 @@ async fn write_tools_carry_the_real_diff_in_details() {
     assert_eq!(edit["diff"].as_str().unwrap().chars().count(), 64 * 1024);
     assert_eq!(edit["added"], 1_500, "counts are taken before the cut");
 }
+
+#[tokio::test]
+async fn module_search_reveals_aliased_consumers_without_reading_the_namesake() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    for (path, body) in [
+        ("src/catalog.mjs", "export function lookup() {}"),
+        (
+            "src/cli.mjs",
+            "import {lookup} from './catalog.mjs';\nlookup();",
+        ),
+        (
+            "src/receipt.mjs",
+            "import {lookup as item} from './catalog.mjs';\nitem();",
+        ),
+        (
+            "src/theme.mjs",
+            "export function lookup(name) { return name; }",
+        ),
+    ] {
+        std::fs::write(root.join(path), body).unwrap();
+    }
+    let summary =
+        crate::workspace_summary::build_workspace_summary(&root.canonicalize().unwrap(), &[]);
+    assert!(summary.contains("src (dir) — catalog.mjs, cli.mjs, receipt.mjs, theme.mjs"));
+    let result = run(
+        root,
+        "grep_files",
+        json!({"pattern":"catalog[.]mjs","context_lines":usize::MAX}),
+    )
+    .await;
+    let output: Value = serde_json::from_str(&result.content.text()).unwrap();
+    let matches = output["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert!(
+        matches
+            .iter()
+            .all(|m| m["file_lines"] == 2 && m["context_after"][0]["line"] == 2)
+    );
+    assert!(
+        matches
+            .iter()
+            .any(|m| m["path"] == "src/receipt.mjs" && m["context_after"][0]["text"] == "item();")
+    );
+}

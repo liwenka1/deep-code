@@ -773,10 +773,14 @@ impl GrepFilesTool {
                     continue;
                 }
                 let before_start = index.saturating_sub(context_lines);
-                let after_end = (index + context_lines + 1).min(lines.len());
+                let after_end = index
+                    .saturating_add(context_lines)
+                    .saturating_add(1)
+                    .min(lines.len());
                 let entry = json!({
                     "path": self.root.relative_display(path),
                     "line_number": index + 1,
+                    "file_lines": lines.len(),
                     "line": line,
                     "context_before": (before_start..index)
                         .map(|line_index| json!({"line": line_index + 1, "text": lines[line_index]}))
@@ -1039,7 +1043,7 @@ impl Tool for GrepFilesTool {
     /// against a contract that could not explain it.
     fn description(&self) -> &str {
         "Search UTF-8 workspace files with a regex. Returns structured matches with file, line \
-         number, and context. Directory walks skip without counting hidden files and anything \
+         number, file_lines, and context. To trace callers of a common name, search the defining module path, then any local import alias. A window spanning lines 1..file_lines already shows the whole file. Directory walks skip without counting hidden files and anything \
          excluded by .gitignore/.ignore, .git/info/exclude, the global core.excludesFile, or a \
          .ignore file in any parent directory above the workspace (the git-specific rules need a \
          .git and stop at the nearest repository root, so an ancestor's .gitignore does not \

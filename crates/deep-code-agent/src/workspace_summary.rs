@@ -52,9 +52,23 @@ fn primary_summary(workspace: &Path) -> String {
         .collect();
     entries.sort();
     entries.truncate(MAX_ENTRIES);
+    let root = crate::pinned_dir::open_canonical(workspace).ok();
     let entries: Vec<String> = entries
         .into_iter()
-        .map(|(name, is_dir)| format!("{name} ({})", if is_dir { "dir" } else { "file" }))
+        .map(|(name, is_dir)| {
+            if !is_dir {
+                return format!("{name} (file)");
+            }
+            let mut label = format!("{name} (dir)");
+            if matches!(
+                name.as_str(),
+                "src" | "lib" | "app" | "spec" | "tests" | "test" | "crates" | "packages"
+            ) && let Some(list) = root.as_ref().and_then(|root| small_directory(root, &name))
+            {
+                label.push_str(&format!(" — {list}"));
+            }
+            label
+        })
         .collect();
 
     if entries.is_empty() {
@@ -73,6 +87,35 @@ fn primary_summary(workspace: &Path) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     )
+}
+
+// Only enumerate small, conventional source/test roots. One extra entry proves a
+// large directory exceeded the budget; dropping its listing keeps the prompt stable.
+fn small_directory(root: &cap_std::fs::Dir, name: &str) -> Option<String> {
+    use cap_fs_ext::DirExt;
+    let dir = root.open_dir_nofollow(name).ok()?;
+    let mut names = Vec::new();
+    for (index, entry) in dir.entries().ok()?.enumerate() {
+        if index == 12 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        if name.starts_with('.') {
+            continue;
+        }
+        if name.len() > 80 || name.chars().any(char::is_control) {
+            return None;
+        }
+        let kind = entry.file_type().ok()?;
+        if kind.is_file() {
+            names.push(name);
+        } else if kind.is_dir() {
+            names.push(format!("{name}/"));
+        }
+    }
+    names.sort();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// Recursive workspace file listing (gitignore-aware, files only, relative
