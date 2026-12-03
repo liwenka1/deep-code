@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{RestorePicker, RestoreReader};
+use crate::app::{RestorePicker, RestoreReader, format_size};
 use deep_code_agent::{EntryKind, SessionEntry};
 
 pub(super) fn render_restore_picker(
@@ -40,16 +40,24 @@ pub(super) fn render_restore_picker(
             let prefix = if selected { "› " } else { "  " };
             let style = if selected { accent } else { Style::default() };
             let number = round.round.to_string();
-            let label = match round
+            let preferred = round
                 .checkpoints
                 .iter()
-                .min_by_key(|point| point.before_turn)
-            {
+                .min_by_key(|point| point.before_turn);
+            let label = match preferred {
                 Some(point) if point.before_turn => TextId::RestoreBeforeTurn,
                 Some(_) => TextId::RestoreAfterTurn,
                 None => TextId::RestoreNoSnapshot,
             };
             let label = tr_with(lang, label, &[("round", &number)]);
+            let size = preferred.map(|point| match point.logical_bytes {
+                Some(bytes) => tr_with(
+                    lang,
+                    TextId::CheckpointLogicalSize,
+                    &[("size", &format_size(bytes))],
+                ),
+                None => tr(lang, TextId::CheckpointSizeUnknown).to_owned(),
+            });
             let prompt = round
                 .prompt
                 .as_deref()
@@ -63,11 +71,16 @@ pub(super) fn render_restore_picker(
             } else {
                 String::new()
             };
-            Line::from(vec![
-                Span::styled(format!("{prefix}{label}  "), style),
-                Span::styled(images, Style::default().fg(Color::DarkGray)),
-                Span::raw(neutralize_display_text(prompt)),
-            ])
+            let mut spans = vec![Span::styled(format!("{prefix}{label}  "), style)];
+            if let Some(size) = size {
+                spans.push(Span::styled(
+                    format!("{size}  "),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            spans.push(Span::styled(images, Style::default().fg(Color::DarkGray)));
+            spans.push(Span::raw(neutralize_display_text(prompt)));
+            Line::from(spans)
         })
         .collect();
     frame.render_widget(Paragraph::new(rows).block(padded()), list);

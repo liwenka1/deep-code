@@ -264,6 +264,8 @@
   "RestoreDraftChanged": "输入框中有草稿，已取消恢复",
   "RestoreBeforeTurn": "第 {round} 轮开始前（旧检查点）",
   "RestoreAfterTurn": "第 {round} 轮结束",
+  "CheckpointLogicalSize": "逻辑大小 {size}",
+  "CheckpointSizeUnknown": "大小未记录",
   "RestoreNoSnapshot": "第 {round} 轮（无工作区快照）",
   "RestorePromptMissing": "原始提问不可用",
   "RestoreImageCount": "[{count} 张图]  ",

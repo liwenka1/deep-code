@@ -34,6 +34,7 @@ mod completion;
 mod editor;
 mod history_search;
 mod images;
+pub(crate) use images::format_size;
 mod selection;
 mod session;
 mod stream;

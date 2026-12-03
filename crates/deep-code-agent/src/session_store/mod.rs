@@ -102,6 +102,9 @@ pub struct CheckpointRecord {
     pub turn_id: TurnId,
     pub label: String,
     pub created_at_ms: u64,
+    /// Sum of captured regular-file lengths, independent of filesystem sharing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_bytes: Option<u64>,
 }
 
 impl CheckpointRecord {
@@ -112,6 +115,7 @@ impl CheckpointRecord {
             turn_id,
             label: label.into(),
             created_at_ms: now_ms(),
+            logical_bytes: None,
         }
     }
 }

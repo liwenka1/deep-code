@@ -264,6 +264,8 @@
   "RestoreDraftChanged": "Restore cancelled because the composer contains a draft",
   "RestoreBeforeTurn": "Before round {round} (legacy checkpoint)",
   "RestoreAfterTurn": "End of round {round}",
+  "CheckpointLogicalSize": "{size} logical",
+  "CheckpointSizeUnknown": "size unrecorded",
   "RestoreNoSnapshot": "Round {round} (no workspace snapshot)",
   "RestorePromptMissing": "Original prompt unavailable",
   "RestoreImageCount": "[{count} images]  ",

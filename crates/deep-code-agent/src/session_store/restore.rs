@@ -27,6 +27,8 @@ pub struct RestorePoint {
     pub id: CheckpointId,
     pub round: usize,
     pub before_turn: bool,
+    /// Logical size recorded at capture, when available.
+    pub logical_bytes: Option<u64>,
 }
 
 /// A saved conversation round, including those without a workspace snapshot.
@@ -331,6 +333,7 @@ impl JsonSessionStore {
                             id: checkpoint.id.clone(),
                             round,
                             before_turn,
+                            logical_bytes: checkpoint.logical_bytes,
                         },
                     )
                 })

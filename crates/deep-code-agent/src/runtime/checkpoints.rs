@@ -136,11 +136,15 @@ impl AgentRuntime {
             Err(error) => Err(error.to_string()),
         };
         let failure = match outcome {
-            Ok(SnapshotOutcome::Created { id, prune_warnings }) => {
+            Ok(SnapshotOutcome::Created {
+                id,
+                logical_bytes,
+                prune_warnings,
+            }) => {
                 for message in prune_warnings {
                     emit(tx, RuntimeEvent::Warning { message });
                 }
-                self.record_checkpoint(id.clone(), turn_id.clone(), label)
+                self.record_checkpoint(id.clone(), turn_id.clone(), label, logical_bytes)
                     .await;
                 emit(
                     tx,
@@ -188,11 +192,20 @@ impl AgentRuntime {
         );
     }
 
-    async fn record_checkpoint(&self, id: CheckpointId, turn_id: TurnId, label: &str) {
+    async fn record_checkpoint(
+        &self,
+        id: CheckpointId,
+        turn_id: TurnId,
+        label: &str,
+        logical_bytes: u64,
+    ) {
         if self.persistence.is_none() {
             return;
         }
-        let checkpoint = CheckpointRecord::new(id, turn_id, label);
+        let checkpoint = CheckpointRecord {
+            logical_bytes: Some(logical_bytes),
+            ..CheckpointRecord::new(id, turn_id, label)
+        };
         // Save the checkpoint and the final assistant entry in one revision.
         self.persist_with(|record| {
             record.checkpoints.push(checkpoint);

@@ -1804,8 +1804,12 @@ async fn turn_snapshots_emit_checkpoint_events() {
 #[tokio::test]
 async fn persistent_runtime_records_checkpoint_metadata() {
     let workspace = tempfile::tempdir().unwrap();
+    let canonical = workspace.path().canonicalize().unwrap();
     let path = workspace.path().join("example.txt");
     std::fs::write(&path, "before").unwrap();
+    let cache = workspace.path().join(".turbo/cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("artifact"), vec![0; 4096]).unwrap();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let mut tools = ToolRegistry::default();
@@ -1831,7 +1835,7 @@ async fn persistent_runtime_records_checkpoint_metadata() {
         client,
         tools,
         "system",
-        workspace.path(),
+        &canonical,
         &crate::config::AgentConfig::builtin(),
     )
     .unwrap()
@@ -1866,6 +1870,12 @@ async fn persistent_runtime_records_checkpoint_metadata() {
     };
     assert_eq!(&checkpoint.turn_id, turn_id);
     assert_eq!(checkpoint.label, "after_turn");
+    let expected_bytes = Some("at the end of the first turn".len() as u64);
+    assert_eq!(checkpoint.logical_bytes, expected_bytes);
+    let points = store
+        .restore_points(&session_id, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(points[0].logical_bytes, expected_bytes);
     let snapshot = workspace
         .path()
         .join(".deep-code/checkpoints")

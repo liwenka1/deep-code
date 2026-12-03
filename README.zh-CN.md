@@ -113,6 +113,8 @@ deepcode session list|resume|delete|export
 
 默认保留已完成轮次的工作区快照，方便恢复到较早的轮次。需要限制磁盘用量时，可在全局配置里将 `[checkpoints]` 下的 `max_snapshots` 设为正数。超出上限后会清理最早的工作区快照。
 
+新快照跳过各级目录中的 `.turbo/cache`。`/checkpoints` 显示快照中普通文件的逻辑大小，写时复制的快照可以共享磁盘块。旧快照继续支持恢复。
+
 在 `/restore` 轮次列表按 `V`，或直接输入 `/restore view 10`，可查看已保存的消息和工具记录。用左右方向键逐条查看。恢复出的副本也支持读取归档轮次。
 
 ### 跨仓库联调(`--add-dir`)

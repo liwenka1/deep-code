@@ -9,6 +9,50 @@ fn line_width(line: &Line<'_>) -> usize {
         .sum()
 }
 
+#[test]
+fn restore_picker_labels_logical_size_and_distinguishes_unmeasured_history() {
+    use crate::app::RestorePicker;
+    use deep_code_agent::{CheckpointId, RestorePoint, RestoreRound};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let rounds = [Some(2_u64 << 30), Some(0), None]
+        .into_iter()
+        .enumerate()
+        .map(|(index, logical_bytes)| {
+            let round = index + 1;
+            RestoreRound {
+                round,
+                prompt: Some("original question".into()),
+                image_count: 0,
+                checkpoints: vec![RestorePoint {
+                    id: CheckpointId(format!("after_turn_{round}")),
+                    round,
+                    before_turn: false,
+                    logical_bytes,
+                }],
+            }
+        })
+        .collect();
+    let picker = RestorePicker {
+        rounds,
+        selected: 0,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+    terminal
+        .draw(|frame| restore::render_restore_picker(frame, &picker, "", Lang::En))
+        .unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    for label in ["2.0 GiB logical", "0 B logical", "size unrecorded"] {
+        assert!(screen.contains(label), "{screen}");
+    }
+}
+
 /// A folded reasoning block is ONE row — that is the whole point: a long chain
 /// of thought must not push the answer it produced off the screen.
 #[test]

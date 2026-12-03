@@ -112,6 +112,7 @@ pub enum SnapshotSkip {
 pub enum SnapshotOutcome {
     Created {
         id: CheckpointId,
+        logical_bytes: u64,
         prune_warnings: Vec<String>,
     },
     Skipped(SnapshotSkip),
@@ -249,14 +250,14 @@ impl CheckpointStore {
         // not swept here, because another process in the same workspace could be
         // mid-snapshot and its staging dir is none of our business.
         let staging = self.storage_root.join(format!(".staging_{id}"));
-        match copy_tree(
+        let logical_bytes = match copy_tree(
             &self.workspace,
             &staging,
             Some(MAX_SNAPSHOT_ENTRIES),
             cancel,
         ) {
-            Ok(CopyStatus::Done) if !cancel.is_cancelled() => {}
-            Ok(CopyStatus::Done) => {
+            Ok(CopyStatus::Done(bytes)) if !cancel.is_cancelled() => bytes,
+            Ok(CopyStatus::Done(_)) => {
                 let _ = fs::remove_dir_all(&staging);
                 return Ok(SnapshotOutcome::Skipped(SnapshotSkip::Cancelled));
             }
@@ -274,7 +275,7 @@ impl CheckpointStore {
                 let _ = fs::remove_dir_all(&staging);
                 return Err(error);
             }
-        }
+        };
         // All newly published snapshots have a lock that remains usable when
         // the collection later becomes read-only.
         let publish = (|| {
@@ -299,6 +300,7 @@ impl CheckpointStore {
             .unwrap_or_else(|error| vec![error.to_string()]);
         Ok(SnapshotOutcome::Created {
             id: CheckpointId(id),
+            logical_bytes,
             prune_warnings,
         })
     }
@@ -566,6 +568,7 @@ fn copy_tree(
     // budget and the periodic cancel check. Restore never bounds or aborts —
     // a partial restore is worse than a slow one.
     let mut copied = 0usize;
+    let mut logical_bytes = 0u64;
     while let Some(entry) = walk.next() {
         // A walk error must never be skipped. `filter_map(Result::ok)` dropped
         // an unreadable directory *together with its entire subtree* and still
@@ -648,18 +651,19 @@ fn copy_tree(
                     fs::create_dir_all(parent)
                         .map_err(|error| checkpoint_error("create snapshot parent", error))?;
                 }
-                copy_file_retrying(entry.path(), &target)
+                let bytes = copy_file_retrying(entry.path(), &target)
                     .map_err(|error| checkpoint_error("copy snapshot file", error))?;
+                logical_bytes = logical_bytes.saturating_add(bytes);
             }
         }
     }
-    Ok(CopyStatus::Done)
+    Ok(CopyStatus::Done(logical_bytes))
 }
 
 /// Whether [`copy_tree`] finished or bailed early (snapshot budget or cancel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopyStatus {
-    Done,
+    Done(u64),
     Aborted,
 }
 
@@ -682,7 +686,7 @@ fn copy_file_retrying(source: &Path, dest: &Path) -> std::io::Result<u64> {
     if cow::clone_file(source, dest) {
         // Match fs::copy's contract (bytes of content copied); a clone shares
         // rather than rewrites them, but the length is the same.
-        return source.metadata().map(|meta| meta.len());
+        return dest.metadata().map(|meta| meta.len());
     }
     retry_sharing_violation(|| fs::copy(source, dest))
 }
@@ -973,7 +977,9 @@ impl CheckpointStore {
         label: &str,
     ) -> Result<(CheckpointId, Vec<String>), ToolError> {
         match self.snapshot(label, &CancellationToken::new())? {
-            SnapshotOutcome::Created { id, prune_warnings } => Ok((id, prune_warnings)),
+            SnapshotOutcome::Created {
+                id, prune_warnings, ..
+            } => Ok((id, prune_warnings)),
             SnapshotOutcome::Skipped(skip) => {
                 panic!("test snapshot unexpectedly skipped: {skip:?}")
             }

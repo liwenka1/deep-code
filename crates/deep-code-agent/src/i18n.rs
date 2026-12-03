@@ -415,6 +415,8 @@ text_ids! {
     RestoreDraftChanged,
     RestoreBeforeTurn,
     RestoreAfterTurn,
+    CheckpointLogicalSize,
+    CheckpointSizeUnknown,
     RestoreNoSnapshot,
     RestorePromptMissing,
     RestoreImageCount,
