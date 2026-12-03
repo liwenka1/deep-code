@@ -16,6 +16,7 @@ use crate::tool::ToolError;
 
 mod cleanup;
 mod fork;
+mod usage;
 pub(crate) use cleanup::RetiredCheckpoints;
 
 const CHECKPOINTS_DIR: &str = "checkpoints";

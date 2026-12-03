@@ -417,6 +417,8 @@ text_ids! {
     RestoreAfterTurn,
     CheckpointLogicalSize,
     CheckpointSizeUnknown,
+    CheckpointMeasureHint,
+    StatusMeasuringCheckpoint,
     RestoreNoSnapshot,
     RestorePromptMissing,
     RestoreImageCount,

@@ -32,7 +32,7 @@ impl OpenCheckpoint {
     // With legacy, lockless storage, retirement can only remove contents
     // after renaming the published ID. Validate after copying into private
     // storage and before exposing the copy or clearing a live workspace.
-    fn verify_publication(&self, id: &CheckpointId) -> Result<(), ToolError> {
+    pub(super) fn verify_publication(&self, id: &CheckpointId) -> Result<(), ToolError> {
         if self.lock.is_none() {
             let present = self
                 .storage

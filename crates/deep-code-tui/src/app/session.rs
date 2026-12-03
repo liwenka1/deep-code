@@ -1,7 +1,8 @@
 use super::*;
 use deep_code_agent::{
-    GlobalConfigUpdate, LoadedAgentConfig, PermissionMode, RestorePoint, RestoreRound,
-    SessionEntry, SessionId, write_global_config_update,
+    CheckpointId, CheckpointStore, GlobalConfigUpdate, LoadedAgentConfig, PermissionMode,
+    RestorePoint, RestoreRound, SessionEntry, SessionId, SessionStoreError,
+    write_global_config_update,
 };
 
 #[cfg(test)]
@@ -11,6 +12,10 @@ pub(super) mod tests;
 
 pub(super) enum RestoreRead {
     Rounds(Vec<RestoreRound>),
+    Size {
+        id: CheckpointId,
+        bytes: u64,
+    },
     Transcript {
         round: usize,
         entries: Vec<Arc<SessionEntry>>,
@@ -755,22 +760,14 @@ impl App {
                     None => store.restore_rounds(&id, &cancel).map(RestoreRead::Rounds),
                 }
             });
-            match scan {
-                Ok(task) => {
-                    self.restore_scan = Some(task);
-                    self.status = self
-                        .tr(if round.is_some() {
-                            TextId::StatusReadingRestoreRound
-                        } else {
-                            TextId::StatusReadingRestorePoints
-                        })
-                        .to_string();
-                }
-                Err(error) => {
-                    self.status =
-                        self.tr_with(TextId::RestoreFailed, &[("error", &error.to_string())])
-                }
-            }
+            self.start_restore_read(
+                scan,
+                if round.is_some() {
+                    TextId::StatusReadingRestoreRound
+                } else {
+                    TextId::StatusReadingRestorePoints
+                },
+            );
             return;
         }
         let current = Arc::clone(&self.runtime);
@@ -821,6 +818,46 @@ impl App {
         }
     }
 
+    fn start_restore_read(
+        &mut self,
+        scan: Result<crate::session_scan::SessionScan<RestoreRead>, SessionStoreError>,
+        status: TextId,
+    ) {
+        match scan {
+            Ok(task) => {
+                self.restore_scan = Some(task);
+                self.status = self.tr(status).to_string();
+            }
+            Err(error) => {
+                self.status = self.tr_with(TextId::RestoreFailed, &[("error", &error.to_string())])
+            }
+        }
+    }
+
+    pub(crate) fn measure_restore_point(&mut self) {
+        let Some(point) = self
+            .restore_picker
+            .as_ref()
+            .and_then(|picker| picker.rounds[picker.selected].preferred_checkpoint())
+        else {
+            return;
+        };
+        if point.logical_bytes.is_some() || self.restore_scan.is_some() {
+            return;
+        }
+        let id = point.id.clone();
+        let workspace = self.workspace.clone();
+        let scan = crate::session_scan::SessionScan::spawn(move |cancel| {
+            let bytes = CheckpointStore::new(workspace)
+                .and_then(|store| store.measure_logical_bytes(&id, &cancel))
+                .map_err(|error| SessionStoreError::Io {
+                    message: error.to_string(),
+                })?;
+            Ok(RestoreRead::Size { id, bytes })
+        });
+        self.start_restore_read(scan, TextId::StatusMeasuringCheckpoint);
+    }
+
     pub(crate) fn move_restore_picker(&mut self, by: isize) {
         if let Some(picker) = &mut self.restore_picker {
             picker.selected = picker
@@ -831,12 +868,10 @@ impl App {
     }
 
     pub(crate) fn accept_restore_picker(&mut self) {
-        let point = self.restore_picker.as_ref().and_then(|picker| {
-            picker.rounds[picker.selected]
-                .checkpoints
-                .iter()
-                .min_by_key(|point| point.before_turn)
-        });
+        let point = self
+            .restore_picker
+            .as_ref()
+            .and_then(|picker| picker.rounds[picker.selected].preferred_checkpoint());
         if let Some(point) = point {
             let selector = point.id.0.clone();
             self.restore_picker = None;
@@ -891,6 +926,18 @@ impl App {
             self.restore_scan = None;
             match result {
                 Ok(RestoreRead::Rounds(rounds)) => self.show_restore_rounds(rounds),
+                Ok(RestoreRead::Size { id, bytes }) => {
+                    if let Some(point) = self
+                        .restore_picker
+                        .iter_mut()
+                        .flat_map(|picker| &mut picker.rounds)
+                        .flat_map(|round| &mut round.checkpoints)
+                        .find(|point| point.id == id)
+                    {
+                        point.logical_bytes = Some(bytes);
+                    }
+                    self.status.clear();
+                }
                 Ok(RestoreRead::Transcript { round, entries }) if !self.runtime_busy() => {
                     self.restore_reader = Some(RestoreReader {
                         round,

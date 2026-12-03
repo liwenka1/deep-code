@@ -90,6 +90,16 @@ async fn restore_lists_the_round_and_switches_to_an_independently_resumable_work
     app.close_restore_overlay();
     assert!(app.restore_picker.is_some());
     app.move_restore_picker(1);
+    assert_eq!(
+        app.restore_picker.as_ref().unwrap().rounds[1].checkpoints[0].logical_bytes,
+        None
+    );
+    app.measure_restore_point();
+    finish_restore_request(&mut app).await;
+    assert_eq!(
+        app.restore_picker.as_ref().unwrap().rounds[1].checkpoints[0].logical_bytes,
+        Some("first version".len() as u64)
+    );
     app.accept_restore_picker();
     assert_eq!(app.workspace, source.workspace);
     finish_restore_request(&mut app).await;

@@ -373,6 +373,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             KeyCode::Home => app.move_restore_picker(isize::MIN),
             KeyCode::End => app.move_restore_picker(isize::MAX),
             KeyCode::Enter if key.modifiers.is_empty() => app.accept_restore_picker(),
+            KeyCode::Char('s' | 'S')
+                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
+            {
+                app.measure_restore_point();
+            }
             KeyCode::Char('v' | 'V')
                 if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
             {

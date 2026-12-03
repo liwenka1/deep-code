@@ -40,6 +40,15 @@ pub struct RestoreRound {
     pub checkpoints: Vec<RestorePoint>,
 }
 
+impl RestoreRound {
+    /// Point selected by Enter in the round picker.
+    pub fn preferred_checkpoint(&self) -> Option<&RestorePoint> {
+        self.checkpoints
+            .iter()
+            .min_by_key(|point| point.before_turn)
+    }
+}
+
 /// A saved branch whose private workspace is removed if the caller abandons it.
 pub struct PreparedRestore {
     pub point: RestorePoint,

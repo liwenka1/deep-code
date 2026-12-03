@@ -266,6 +266,8 @@
   "RestoreAfterTurn": "End of round {round}",
   "CheckpointLogicalSize": "{size} logical",
   "CheckpointSizeUnknown": "size unrecorded",
+  "CheckpointMeasureHint": "s to measure size",
+  "StatusMeasuringCheckpoint": "Measuring checkpoint size… Esc to cancel",
   "RestoreNoSnapshot": "Round {round} (no workspace snapshot)",
   "RestorePromptMissing": "Original prompt unavailable",
   "RestoreImageCount": "[{count} images]  ",

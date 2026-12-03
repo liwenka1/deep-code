@@ -40,10 +40,7 @@ pub(super) fn render_restore_picker(
             let prefix = if selected { "› " } else { "  " };
             let style = if selected { accent } else { Style::default() };
             let number = round.round.to_string();
-            let preferred = round
-                .checkpoints
-                .iter()
-                .min_by_key(|point| point.before_turn);
+            let preferred = round.preferred_checkpoint();
             let label = match preferred {
                 Some(point) if point.before_turn => TextId::RestoreBeforeTurn,
                 Some(_) => TextId::RestoreAfterTurn,
@@ -56,6 +53,7 @@ pub(super) fn render_restore_picker(
                     TextId::CheckpointLogicalSize,
                     &[("size", &format_size(bytes))],
                 ),
+                None if selected => tr(lang, TextId::CheckpointMeasureHint).to_owned(),
                 None => tr(lang, TextId::CheckpointSizeUnknown).to_owned(),
             });
             let prompt = round
