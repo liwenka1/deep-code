@@ -1118,6 +1118,80 @@ fn windows_restore_replaces_nested_directories_and_preserves_ntfs_streams() {
 }
 
 #[test]
+fn turbo_cache_is_pruned_from_new_snapshots_and_legacy_copies_still_restore() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let store = CheckpointStore::new(root).unwrap();
+    for path in [
+        ".turbo/cache/output",
+        "app/.turbo/cache/output",
+        ".turbo/settings.json",
+        "app/.turbo/cache-info",
+        "src/cache/output",
+        "file/.turbo/cache",
+        "local.env",
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"saved").unwrap();
+    }
+    fs::write(root.join(".gitignore"), ".turbo\nlocal.env\n").unwrap();
+    let (id, _) = store.snapshot_created("after_turn").unwrap();
+    let saved = store.storage_root.join(&id.0);
+    for cache in [".turbo/cache", "app/.turbo/cache"] {
+        assert!(!saved.join(cache).exists());
+    }
+    for kept in [
+        ".turbo/settings.json",
+        "app/.turbo/cache-info",
+        "src/cache/output",
+        "file/.turbo/cache",
+        "local.env",
+    ] {
+        assert_eq!(fs::read(saved.join(kept)).unwrap(), b"saved");
+    }
+    fs::write(root.join(".turbo/cache/output"), b"rebuilt").unwrap();
+    fs::write(root.join(".turbo/settings.json"), b"changed").unwrap();
+    store.restore(&id).unwrap();
+    assert_eq!(
+        fs::read(root.join(".turbo/cache/output")).unwrap(),
+        b"rebuilt"
+    );
+    assert_eq!(
+        fs::read(root.join(".turbo/settings.json")).unwrap(),
+        b"saved"
+    );
+
+    // Recreate the layout of a checkpoint published before the exclusion.
+    let id = CheckpointId("before_turn_1".into());
+    let cache = store.storage_root.join(&id.0).join("app/.turbo/cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("old"), b"historical").unwrap();
+    store.restore(&id).unwrap();
+    assert_eq!(
+        fs::read(root.join("app/.turbo/cache/old")).unwrap(),
+        b"historical"
+    );
+    assert_eq!(
+        fs::read(root.join("app/.turbo/cache/output")).unwrap(),
+        b"saved"
+    );
+    let fork = tempfile::tempdir().unwrap();
+    store
+        .copy_for_fork(
+            &id,
+            &fork.path().canonicalize().unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(fork.path().join("app/.turbo/cache/old")).unwrap(),
+        b"historical"
+    );
+    assert!(!fork.path().join("app/.turbo/cache/output").exists());
+}
+
+#[test]
 fn in_place_restore_replays_captured_legacy_paths_and_keeps_uncaptured_neighbors() {
     let temp = tempfile::tempdir().unwrap();
     let store = CheckpointStore::new(temp.path()).unwrap();

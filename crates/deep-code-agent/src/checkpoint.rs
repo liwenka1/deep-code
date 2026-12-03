@@ -468,6 +468,7 @@ fn sanitize_label(label: &str) -> String {
         .collect()
 }
 
+// These paths are also omitted when creating an isolated restore copy.
 fn should_skip(rel: &Path) -> bool {
     // Unambiguous generated names at any depth.
     let any_depth = rel.components().any(|component| {
@@ -489,6 +490,12 @@ fn should_skip(rel: &Path) -> bool {
         (Some(std::path::Component::Normal(name)), None)
             if name.to_str().is_some_and(|part| SKIP_DIRS_TOP_LEVEL.contains(&part))
     )
+}
+
+// Old snapshots can contain Turbo cache files. Forks replay those files, and
+// an in-place restore overlays only the entries that were actually captured.
+fn skip_capture(rel: &Path, is_dir: bool) -> bool {
+    should_skip(rel) || (is_dir && rel.ends_with(".turbo/cache"))
 }
 
 // These are live store and repository internals, including on case-folding volumes.
@@ -576,7 +583,7 @@ fn copy_tree(
         if rel.as_os_str().is_empty() {
             continue;
         }
-        if should_skip(rel) {
+        if skip_capture(rel, entry.file_type().is_dir()) {
             // Prune, don't just `continue`: a bare `continue` still descends.
             // Every snapshot therefore walked all of `node_modules`,
             // `target` and `.git` — and, because snapshots live at
@@ -897,10 +904,8 @@ fn clear_workspace_contents(
             let entry = entry.map_err(|e| checkpoint_error("read workspace entry", e))?;
             let name = entry.file_name();
             let relative = prefix.join(&name);
-            let overlay = overlay || should_skip(&relative);
             if restore_reserved(&dir, &name)
                 .map_err(|e| checkpoint_error("identify workspace entry", e))?
-                || (overlay && !snapshot_covers(snapshot, &relative))
             {
                 kept = true;
                 continue;
@@ -908,6 +913,11 @@ fn clear_workspace_contents(
             let kind = entry
                 .file_type()
                 .map_err(|e| checkpoint_error("stat workspace entry", e))?;
+            let overlay = overlay || skip_capture(&relative, kind.is_dir());
+            if overlay && !snapshot_covers(snapshot, &relative) {
+                kept = true;
+                continue;
+            }
             match classify(kind.is_symlink(), kind.is_dir(), kind.is_file()) {
                 Entry::Dir => pending.push(Visit::Directory(relative, overlay)),
                 Entry::File => dir
