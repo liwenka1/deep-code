@@ -266,6 +266,7 @@
   "RestoreAfterTurn": "第 {round} 轮结束",
   "CheckpointLogicalSize": "逻辑大小 {size}",
   "CheckpointSizeUnknown": "大小未记录",
+  "CheckpointLowSpace": "检查点所在磁盘剩余 {mib} MiB。可用 /checkpoints 查看大小，或在全局配置的 [checkpoints] 中设置 max_snapshots，限制保留份数。",
   "CheckpointMeasureHint": "按 s 统计大小",
   "StatusMeasuringCheckpoint": "正在统计检查点大小… 按 Esc 取消",
   "RestoreNoSnapshot": "第 {round} 轮（无工作区快照）",

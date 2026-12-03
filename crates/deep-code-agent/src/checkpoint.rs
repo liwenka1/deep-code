@@ -129,6 +129,7 @@ pub struct CheckpointStore {
     /// skip the walk entirely instead of re-scanning a too-large tree every
     /// time. Shared across clones (the runtime holds the store behind an `Arc`).
     oversized: Arc<AtomicBool>,
+    low_space_warned: Arc<AtomicBool>,
 }
 
 impl CheckpointStore {
@@ -161,6 +162,7 @@ impl CheckpointStore {
             storage_root,
             max_snapshots: DEFAULT_MAX_SNAPSHOTS,
             oversized: Arc::new(AtomicBool::new(false)),
+            low_space_warned: Arc::new(AtomicBool::new(false)),
         })
     }
 

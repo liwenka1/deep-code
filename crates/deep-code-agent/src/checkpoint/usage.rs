@@ -1,6 +1,13 @@
 use super::*;
 
 impl CheckpointStore {
+    /// Report the available bytes once per low-space episode on the volume
+    /// that actually contains the checkpoints. A failed probe is advisory.
+    pub(crate) fn low_space_warning(&self) -> Option<u64> {
+        let (available, capacity) = volume_space(&self.storage_root)?;
+        new_low_space_warning(&self.low_space_warned, available, capacity).then_some(available)
+    }
+
     /// Measure one published checkpoint's regular files without following links.
     /// Older checkpoints can be measured on demand without rewriting the session.
     pub fn measure_logical_bytes(
@@ -15,6 +22,50 @@ impl CheckpointStore {
         point.verify_publication(id)?;
         Ok(bytes)
     }
+}
+
+fn new_low_space_warning(warned: &AtomicBool, available: u64, capacity: u64) -> bool {
+    // Scale down on small volumes so a nearly empty volume never warns.
+    let low = available < (5u64 << 30).min(capacity / 20);
+    let already_warned = warned.swap(low, Ordering::Relaxed);
+    low && !already_warned
+}
+
+#[cfg(unix)]
+fn volume_space(path: &Path) -> Option<(u64, u64)> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    let unit = if stat.f_frsize == 0 {
+        stat.f_bsize
+    } else {
+        stat.f_frsize
+    };
+    Some((
+        stat.f_bavail.saturating_mul(unit),
+        stat.f_blocks.saturating_mul(unit),
+    ))
+}
+
+#[cfg(windows)]
+fn volume_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut available, mut capacity) = (0, 0);
+    // The path is NUL-terminated. Both output pointers remain writable for the call.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            &mut capacity,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some((available, capacity))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_space(_path: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 fn logical_bytes(root: &Dir, cancel: &CancellationToken) -> io::Result<u64> {
@@ -44,6 +95,26 @@ fn logical_bytes(root: &Dir, cancel: &CancellationToken) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_space_warns_once_until_the_volume_recovers() {
+        let warned = AtomicBool::new(false);
+        const GIB: u64 = 1 << 30;
+        assert!(!new_low_space_warning(&warned, GIB, 2 * GIB));
+        assert!(new_low_space_warning(&warned, 2 * GIB, 500 * GIB));
+        assert!(!new_low_space_warning(&warned, GIB, 500 * GIB));
+        assert!(!new_low_space_warning(&warned, 5 * GIB, 500 * GIB));
+        assert!(new_low_space_warning(&warned, GIB / 32, 2 * GIB));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn reads_the_volume_containing_checkpoint_storage() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(ws.path()).unwrap();
+        let (available, capacity) = volume_space(&store.storage_root).unwrap();
+        assert!(capacity > 0 && available <= capacity);
+    }
 
     #[test]
     fn legacy_size_counts_captured_cache_and_does_not_follow_links() {

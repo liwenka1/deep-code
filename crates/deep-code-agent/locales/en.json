@@ -266,6 +266,7 @@
   "RestoreAfterTurn": "End of round {round}",
   "CheckpointLogicalSize": "{size} logical",
   "CheckpointSizeUnknown": "size unrecorded",
+  "CheckpointLowSpace": "The checkpoint volume has {mib} MiB available. Use /checkpoints to inspect sizes or set [checkpoints] max_snapshots in your global config to limit retention.",
   "CheckpointMeasureHint": "s to measure size",
   "StatusMeasuringCheckpoint": "Measuring checkpoint size… Esc to cancel",
   "RestoreNoSnapshot": "Round {round} (no workspace snapshot)",

@@ -40,12 +40,12 @@ cap-fs-ext = "4.0.3"
 # Process-group kill for shell/job children (killpg on timeout/cancel).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 
 # Linux sandbox backend (Landlock filesystem confinement + seccomp syscall
 # filtering). Linux-only so macOS/Windows builds never pull these.
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
-rustix = { version = "1", features = ["fs"] }
 seccompiler = "0.5"
 
 # Windows sandbox backend (Job Object: process-tree kill + resource limits).

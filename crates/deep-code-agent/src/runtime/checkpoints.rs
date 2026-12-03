@@ -119,6 +119,8 @@ impl AgentRuntime {
         // snapshot`) rather than after the whole tree has been copied.
         let store = Arc::clone(store);
         let cancel = cancel.clone();
+        let events = tx.clone();
+        let lang = self.ui_lang();
         let idle_jobs = match &self.jobs {
             Some(jobs) => jobs.idle_workspace().await.map(Some),
             None => Ok(None),
@@ -126,6 +128,20 @@ impl AgentRuntime {
         let outcome = match idle_jobs {
             Ok(idle_jobs) => tokio::task::spawn_blocking(move || {
                 let _idle_jobs = idle_jobs;
+                if !cancel.is_cancelled()
+                    && let Some(available) = store.low_space_warning()
+                {
+                    emit(
+                        &events,
+                        RuntimeEvent::Warning {
+                            message: crate::tr_with(
+                                lang,
+                                crate::TextId::CheckpointLowSpace,
+                                &[("mib", &(available >> 20).to_string())],
+                            ),
+                        },
+                    );
+                }
                 store
                     .snapshot(label, &cancel)
                     .map_err(|error| error.to_string())

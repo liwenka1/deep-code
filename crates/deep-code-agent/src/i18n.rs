@@ -540,6 +540,7 @@ text_ids! {
     SafetyInstallSuggestion,
     // 运行时其它用户可见提示
     CheckpointSnapshotFailed,
+    CheckpointLowSpace,
     CheckpointDisabledTooLarge,
     ApprovalCommandMoreRows,
     TurnStepLimitReached,

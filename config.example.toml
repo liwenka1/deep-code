@@ -65,7 +65,8 @@
 
 [checkpoints]
 # Snapshot retention. A workspace snapshot is taken after each completed turn. Beyond
-# this count the oldest are deleted. Zero keeps every snapshot.
+# this count the oldest are deleted. The default (0) keeps every snapshot.
+# A warning appears when the volume has both under 5 GiB and under 5% available.
 # max_snapshots = 20
 
 [sandbox]
