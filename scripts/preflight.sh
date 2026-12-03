@@ -13,6 +13,29 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+debug_cache_usage() {
+  echo 'Cargo dev/test artifacts (read-only estimate):' >&2
+  cargo clean --locked --profile dev --dry-run
+}
+
+if [[ $# -gt 0 ]]; then
+  if [[ $# -eq 1 && $1 == --disk-usage ]]; then
+    debug_cache_usage
+    exit 0
+  fi
+  echo 'Usage: bash scripts/preflight.sh [--disk-usage]' >&2
+  exit 2
+fi
+
+# A shared cache can have millions of files. Probe its volumes on normal
+# runs and leave the per-file walk to an explicit --disk-usage request.
+echo 'For a Cargo dev/test size estimate, run: bash scripts/preflight.sh --disk-usage' >&2
+if command -v python3 >/dev/null 2>&1; then
+  if ! cargo metadata --locked --offline --no-deps --format-version 1 | python3 scripts/build-space.py; then
+    echo 'Could not read available build space. Continuing preflight.' >&2
+  fi
+fi
+
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 # ci.yml's rustdoc job, both halves: the public pass catches a doc link that

@@ -20,6 +20,8 @@ CI 配置见 [.github/workflows/ci.yml](./.github/workflows/ci.yml)。
 
 开发和测试共用 Cargo 的调试配置。`target/debug` 默认保留回溯需要的源码行号，增量编译照常启用。用调试器检查局部变量时，可为本次命令打开完整调试信息，例如 `CARGO_PROFILE_DEV_DEBUG=2 cargo test --locked -p deep-code-agent --lib`。
 
+`preflight.sh` 在有 Python 3 时会查询 Cargo 构建卷的剩余空间，低于 5 GiB 时提醒。需要查看 dev/test 产物的文件数和估算大小时，运行 `bash scripts/preflight.sh --disk-usage`。逐文件统计由 Cargo 的 `--dry-run` 提供，遵循当前 target 和 build 目录配置。确认需要腾出空间后，可手动运行 `cargo clean --profile dev`。使用共享构建目录时，这会清理该目录中其他项目共用的调试产物，下次构建会重新编译。
+
 ## 按模块验证
 
 | 模块 | 命令 | 主要范围 |
