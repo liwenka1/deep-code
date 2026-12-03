@@ -14,6 +14,11 @@ rust-version = "1.96"
 license = "MIT"
 repository = "https://github.com/liwenka1/deep-code"
 
+# Keep source locations in dev/test backtraces. For a debugger session with
+# local variables, build with CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
 # 最小体积 release profile —— 用于 npm 分发
 [profile.release]
 opt-level = "z"

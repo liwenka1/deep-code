@@ -18,6 +18,8 @@ node --test scripts/run-service-canary.test.mjs
 这三项共同覆盖常规本地检查，不调用付费模型或执行 SWE-bench 真实评测。
 CI 配置见 [.github/workflows/ci.yml](./.github/workflows/ci.yml)。
 
+开发和测试共用 Cargo 的调试配置。`target/debug` 默认保留回溯需要的源码行号，增量编译照常启用。用调试器检查局部变量时，可为本次命令打开完整调试信息，例如 `CARGO_PROFILE_DEV_DEBUG=2 cargo test --locked -p deep-code-agent --lib`。
+
 ## 按模块验证
 
 | 模块 | 命令 | 主要范围 |
