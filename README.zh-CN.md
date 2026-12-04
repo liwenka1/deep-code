@@ -115,6 +115,8 @@ deepcode session list|resume|delete|export
 
 新快照跳过各级目录中的 `.turbo/cache`。`/checkpoints` 显示快照中普通文件的逻辑大小，写时复制的快照可以共享磁盘块。选中未记录大小的旧快照，按 `s` 可单独统计，Esc 可取消。旧快照继续支持恢复。
 
+在 macOS 和 Linux 上使用默认保留策略时，Deep Code 核对文件一致后，相邻轮次可以共用一份工作区快照。每轮都能单独恢复到当时的对话。设置正数 `max_snapshots` 后，按轮次保留最近的快照。
+
 在 `/restore` 轮次列表按 `V`，或直接输入 `/restore view 10`，可查看已保存的消息和工具记录。用左右方向键逐条查看。恢复出的副本也支持读取归档轮次。
 
 ### 跨仓库联调(`--add-dir`)

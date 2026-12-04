@@ -1801,6 +1801,95 @@ async fn turn_snapshots_emit_checkpoint_events() {
     assert_eq!(checkpoints, vec!["after_turn"]);
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn unchanged_rounds_share_files_but_restore_their_own_transcripts_after_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().canonicalize().unwrap();
+    let file = workspace.join("manual");
+    std::fs::write(&file, "old").unwrap();
+    let config = AgentConfig::builtin();
+    let runtime = AgentRuntime::with_new_session(
+        ScriptedClient::new(vec![ok_turn()]),
+        ToolRegistry::default(),
+        "system",
+        &workspace,
+        &config,
+    )
+    .unwrap()
+    .with_checkpoints(&workspace, &mut Vec::new());
+    let session = runtime.session_id().await.unwrap();
+    drain(&mut runtime.submit_user("first question").await).await;
+    runtime.shutdown().await;
+
+    let sessions = crate::JsonSessionStore::for_workspace(&workspace).unwrap();
+    let record = sessions.load(&session).unwrap();
+    let runtime = AgentRuntime::from_session_record(
+        ScriptedClient::new(vec![ok_turn(), ok_turn()]),
+        ToolRegistry::default(),
+        record,
+        crate::JsonSessionStore::for_workspace(&workspace).unwrap(),
+        config,
+    )
+    .with_checkpoints(&workspace, &mut Vec::new());
+    let events = drain(&mut runtime.submit_user("second question").await).await;
+    let shared = events
+        .iter()
+        .find_map(|event| match event {
+            RuntimeEvent::CheckpointCreated { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let old_time = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, "new").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    drain(&mut runtime.submit_user("after an editor save").await).await;
+    runtime.shutdown().await;
+
+    let cancel = CancellationToken::new();
+    let points = sessions.restore_points(&session, &cancel).unwrap();
+    assert_eq!(points.len(), 3);
+    assert_eq!(shared, points[1].id);
+    assert_ne!(points[0].id, shared);
+    assert_eq!(points[0].id.storage_id(), shared.storage_id());
+    assert_ne!(points[2].id.storage_id(), shared.storage_id());
+    assert_eq!(
+        crate::CheckpointStore::new(&workspace)
+            .unwrap()
+            .list()
+            .unwrap()
+            .len(),
+        2
+    );
+    for (i, point) in points.iter().enumerate() {
+        let round = i + 1;
+        let fork = sessions
+            .prepare_restore(&session, &point.id.0, &cancel)
+            .unwrap();
+        assert_eq!(fork.point.round, round);
+        assert_eq!(fork.record().turns.len(), round);
+        assert_eq!(
+            std::fs::read(fork.record().workspace.join("manual")).unwrap(),
+            if round == 3 { b"new" } else { b"old" }
+        );
+        let numbered = sessions
+            .session_at_checkpoint(&session, &round.to_string(), &cancel)
+            .unwrap()
+            .0;
+        assert_eq!(&numbered, point);
+    }
+    crate::CheckpointStore::new(&workspace)
+        .unwrap()
+        .restore(&shared)
+        .unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), b"old");
+}
+
 #[tokio::test]
 async fn persistent_runtime_records_checkpoint_metadata() {
     let workspace = tempfile::tempdir().unwrap();

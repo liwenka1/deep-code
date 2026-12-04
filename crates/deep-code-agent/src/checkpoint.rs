@@ -16,6 +16,8 @@ use crate::tool::ToolError;
 
 mod cleanup;
 mod fork;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod reuse;
 mod usage;
 pub(crate) use cleanup::RetiredCheckpoints;
 
@@ -214,6 +216,34 @@ impl CheckpointStore {
     #[must_use]
     pub fn workspace(&self) -> &Path {
         &self.workspace
+    }
+
+    /// Reuse only a snapshot already owned by this session. A configured
+    /// count cap retains the existing per-round publication and eviction order.
+    pub(crate) fn snapshot_after_turn(
+        &self,
+        previous: Option<&CheckpointId>,
+        cancel: &CancellationToken,
+    ) -> Result<SnapshotOutcome, ToolError> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.max_snapshots == 0
+            && !self.oversized.load(Ordering::Relaxed)
+            && let Some(previous) = previous
+            && let Some(logical_bytes) = reuse::match_previous(self, previous, cancel)
+        {
+            return Ok(SnapshotOutcome::Created {
+                id: CheckpointId(format!(
+                    "{}@{}",
+                    previous.storage_name(),
+                    uuid::Uuid::new_v4().simple()
+                )),
+                logical_bytes,
+                prune_warnings: Vec::new(),
+            });
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = previous;
+        self.snapshot("after_turn", cancel)
     }
 
     /// Capture a full workspace snapshot under side storage, then prune the

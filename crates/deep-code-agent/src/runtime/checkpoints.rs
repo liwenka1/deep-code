@@ -121,6 +121,17 @@ impl AgentRuntime {
         let cancel = cancel.clone();
         let events = tx.clone();
         let lang = self.ui_lang();
+        let previous = match &self.persistence {
+            Some(persistence) => persistence
+                .record
+                .lock()
+                .await
+                .checkpoints
+                .last()
+                .filter(|point| point.label == label)
+                .map(|point| point.id.clone()),
+            None => None,
+        };
         let idle_jobs = match &self.jobs {
             Some(jobs) => jobs.idle_workspace().await.map(Some),
             None => Ok(None),
@@ -143,7 +154,7 @@ impl AgentRuntime {
                     );
                 }
                 store
-                    .snapshot(label, &cancel)
+                    .snapshot_after_turn(previous.as_ref(), &cancel)
                     .map_err(|error| error.to_string())
             })
             .await
