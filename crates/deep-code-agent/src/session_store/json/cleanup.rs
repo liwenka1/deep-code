@@ -413,7 +413,7 @@ impl JsonSessionStore {
         let ids: Vec<_> = remaining
             .iter()
             .take(PAGE)
-            .map(|point| point.id.clone())
+            .map(|point| point.id.storage_id())
             .collect();
         if !ids.is_empty() {
             let defer = match self.retire_candidates(ids.iter().cloned().collect(), guard) {
@@ -593,8 +593,9 @@ impl JsonSessionStore {
                 };
                 let (record, _) = self.read_while_locked(&self.root.join(name), None)?;
                 for point in &record.checkpoints {
-                    candidates.remove(&point.id);
-                    if let Some(object) = identity(&point.id)?
+                    let snapshot = point.id.storage_id();
+                    candidates.remove(&snapshot);
+                    if let Some(object) = identity(&snapshot)?
                         && let Some(aliases) = by_object.remove(&object)
                     {
                         for alias in aliases {

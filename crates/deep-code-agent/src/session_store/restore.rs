@@ -335,17 +335,20 @@ impl JsonSessionStore {
                     _ => return None,
                 };
                 let &round = rounds.get(&checkpoint.turn_id)?;
-                saved.binary_search(&checkpoint.id).is_ok().then(|| {
-                    (
-                        checkpoint,
-                        RestorePoint {
-                            id: checkpoint.id.clone(),
-                            round,
-                            before_turn,
-                            logical_bytes: checkpoint.logical_bytes,
-                        },
-                    )
-                })
+                saved
+                    .binary_search_by(|id| id.0.as_str().cmp(checkpoint.id.storage_name()))
+                    .is_ok()
+                    .then(|| {
+                        (
+                            checkpoint,
+                            RestorePoint {
+                                id: checkpoint.id.clone(),
+                                round,
+                                before_turn,
+                                logical_bytes: checkpoint.logical_bytes,
+                            },
+                        )
+                    })
             })
             .collect())
     }

@@ -2,6 +2,24 @@ use super::*;
 use std::fs;
 
 #[test]
+fn shared_round_ids_resolve_only_to_published_snapshot_names() {
+    let suffix = "1234567890abcdef1234567890abcdef";
+    let name = "after_turn_123";
+    let id = CheckpointId(format!("{name}@{suffix}"));
+    assert_eq!(id.storage_name(), name);
+    assert!(!is_snapshot_name(&id.0));
+    for invalid in [
+        format!("../{name}@{suffix}"),
+        format!(".staging_123@{suffix}"),
+        format!("{name}@{suffix}@{suffix}"),
+        format!("junk@{suffix}"),
+        format!("{name}@bad"),
+    ] {
+        assert!(validate_checkpoint_id(&CheckpointId(invalid)).is_err());
+    }
+}
+
+#[test]
 fn copy_file_retrying_copies_contents() {
     // On macOS/Linux this exercises the CoW clone fast path (falling back
     // to fs::copy on non-CoW filesystems); the contract is identical

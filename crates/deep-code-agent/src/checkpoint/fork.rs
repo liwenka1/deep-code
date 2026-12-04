@@ -20,7 +20,7 @@ impl OpenCheckpoint {
         let lock = StoreLock::shared_checkpoint(&storage, cancel)
             .map_err(|error| ToolError::exec_failed("checkpoint", error.to_string()))?;
         let source = storage
-            .open_dir_nofollow(&id.0)
+            .open_dir_nofollow(id.storage_name())
             .map_err(|error| checkpoint_error("open selected checkpoint", error))?;
         Ok(Self {
             source,
@@ -36,7 +36,7 @@ impl OpenCheckpoint {
         if self.lock.is_none() {
             let present = self
                 .storage
-                .open_dir_nofollow(&id.0)
+                .open_dir_nofollow(id.storage_name())
                 .and_then(|dir| crate::pinned_dir::same_directory(&dir, &self.source))
                 .map_err(|error| checkpoint_error("verify selected checkpoint", error))?;
             let still_lockless = self

@@ -525,7 +525,7 @@ pub(crate) fn prepare_record(
         checkpoint_ids: record
             .checkpoints
             .iter()
-            .map(|point| point.id.clone())
+            .map(|point| point.id.storage_id())
             .collect(),
         id: record.id.clone(),
         json,

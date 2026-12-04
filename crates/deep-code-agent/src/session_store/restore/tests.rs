@@ -60,7 +60,9 @@ fn deleting_sessions_reclaims_checkpoints_after_the_last_reference() {
     let mut other = SessionRecord::new(workspace.to_path_buf(), "system");
     other.entries.clone_from(&original.entries);
     other.turns.clone_from(&original.turns);
-    other.checkpoints.push(original.checkpoints[0].clone());
+    let mut alias = original.checkpoints[0].clone();
+    alias.id = CheckpointId(format!("{}@{}", shared.0, uuid::Uuid::new_v4().simple()));
+    other.checkpoints.push(alias);
     store.save(&mut other).unwrap();
     // A live turn can create its snapshot before saving any reference to it.
     let (pending, _) = snapshots.snapshot_created("after_turn").unwrap();
@@ -74,6 +76,13 @@ fn deleting_sessions_reclaims_checkpoints_after_the_last_reference() {
     let restored = store
         .prepare_restore(&other.id, "1", &CancellationToken::new())
         .unwrap();
+    assert_eq!(restored.point.id, other.checkpoints[0].id);
+    assert_eq!(
+        snapshots
+            .measure_logical_bytes(&restored.point.id, &CancellationToken::new())
+            .unwrap(),
+        content.len() as u64
+    );
     store.delete(&other.id).unwrap();
     assert_eq!(snapshots.list().unwrap(), vec![pending]);
     assert_eq!(

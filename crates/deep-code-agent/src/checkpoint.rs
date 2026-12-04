@@ -90,9 +90,29 @@ const CANCEL_CHECK_INTERVAL: usize = 512;
 /// unchanged file contents are shared between snapshots.
 pub const DEFAULT_MAX_SNAPSHOTS: usize = 0;
 
-/// Identifier for a workspace snapshot stored outside `.git`.
+/// A restore point. Rounds sharing a snapshot append `@<uuid>` to the
+/// physical directory name, so selecting either round keeps its transcript.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CheckpointId(pub String);
+
+impl CheckpointId {
+    pub(crate) fn storage_name(&self) -> &str {
+        match self.0.split_once('@') {
+            Some((name, round))
+                if is_snapshot_name(name)
+                    && round.len() == 32
+                    && round.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                name
+            }
+            _ => &self.0,
+        }
+    }
+
+    pub(crate) fn storage_id(&self) -> Self {
+        Self(self.storage_name().to_owned())
+    }
+}
 
 /// Why a snapshot produced no checkpoint. Distinct from an error:
 /// the turn goes on regardless, and neither reason is a failure to surface as
@@ -376,6 +396,8 @@ impl CheckpointStore {
         Ok(kept)
     }
 
+    /// List distinct published workspace snapshots. A session can retain
+    /// several round-specific restore points for one of these directories.
     pub fn list(&self) -> Result<Vec<CheckpointId>, ToolError> {
         Self::list_in(&self.open_storage()?)
     }
@@ -423,7 +445,7 @@ impl CheckpointStore {
 /// `{label}_{millis}` whose final `_`-separated component is a non-empty run of
 /// ASCII digits, and which is otherwise a valid single-component id.
 pub(crate) fn is_snapshot_name(name: &str) -> bool {
-    validate_checkpoint_id(&CheckpointId(name.to_string())).is_ok()
+    valid_storage_component(name)
         && name
             .rsplit_once('_')
             .is_some_and(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
@@ -445,19 +467,21 @@ fn snapshot_timestamp(id: &str) -> u128 {
 /// file, and `restore` clears the workspace before copying, so an unchecked id
 /// pointing outside storage would be destructive.
 fn validate_checkpoint_id(id: &CheckpointId) -> Result<(), ToolError> {
-    let raw = id.0.as_str();
-    let valid = !raw.is_empty()
-        && raw
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if valid {
+    if valid_storage_component(id.storage_name()) {
         Ok(())
     } else {
         Err(ToolError::exec_failed(
             "checkpoint",
-            format!("invalid checkpoint id '{raw}'"),
+            format!("invalid checkpoint id '{}'", id.0),
         ))
     }
+}
+
+fn valid_storage_component(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn sanitize_label(label: &str) -> String {
