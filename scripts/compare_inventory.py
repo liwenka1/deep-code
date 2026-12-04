@@ -18,6 +18,7 @@ MODEL = "deepseek-flash"
 EFFORT = "high"
 DEEPSEEK_ENDPOINT = "https://api.deepseek.com/beta"
 STEPS_PER_TURN = 24
+WORKTREE_CHECK = "test ran on the final worktree of this turn"
 GRADER_FLAGS = ["--permission", "--allow-fs-read=.", "--test-isolation=none"]
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BINARY = ROOT / "target/debug" / ("deep-code.exe" if os.name == "nt" else "deep-code")
@@ -65,10 +66,13 @@ def read_turn(path):
         raise ValueError("missing print.result")
     telemetry = report.get("telemetry") or {}
     final_tree = (report.get("task") or {}).get("current_tree")
+    test_on_final_tree = None
+    if all(isinstance(tree, str) and tree.strip() for tree in (last_test_tree, final_tree)):
+        test_on_final_tree = last_test_tree == final_tree
     return {
         "status": report["status"], "error": report.get("error"), "failure_kind": failure_kind,
         "session_id": report.get("session_id"), "tool_calls": tool_calls, "test_exits": test_exits,
-        "test_on_final_tree": last_test_tree == final_tree if last_test_tree and final_tree else None,
+        "test_on_final_tree": test_on_final_tree,
         "model": telemetry.get("effective_model"), "reasoning_effort": telemetry.get("reasoning_effort"),
         "cost_cny": (report.get("cost") or {}).get("cny") if report.get("usage") else None,
     }
@@ -130,9 +134,36 @@ def capture_changes(directory, workspace, initial_tree=None):
         git("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", initial_tree, stdout=patch)
 
 
+def score_trial_checks(trial):
+    """Combine the completed checks and preserve any runtime or artifact failure."""
+    failed = []
+    unverified = []
+    for number, turn in enumerate(trial["turns"], 1):
+        checks = turn.get("checks")
+        if checks is None:
+            continue
+        # Older reports omitted this check when either fingerprint was missing.
+        checks.setdefault(WORKTREE_CHECK, turn.get("test_on_final_tree"))
+        for name, passed in checks.items():
+            if passed is False:
+                failed.append(f"turn {number}: {name}")
+            elif passed is None:
+                unverified.append(f"turn {number}: {name}")
+    trial["failed_checks"] = failed
+    trial["unverified_checks"] = unverified
+    if trial["status"] in ("finished", "pass"):
+        if failed:
+            trial["status"] = "fail"
+        elif unverified:
+            trial["status"] = "unscored"
+            trial["reason"] = "insufficient evidence for " + ", ".join(unverified)
+        else:
+            trial["status"] = "pass"
+
+
 def run_trial(binary, expected_digest, directory, timeout, offline):
     workspace = directory / "inventory"
-    trial = {"status": "unscored", "turns": [], "failed_checks": [], "directory": directory.name}
+    trial = {"status": "unscored", "turns": [], "directory": directory.name}
     started = time.monotonic()
     initial_tree = None
     try:
@@ -160,16 +191,13 @@ def run_trial(binary, expected_digest, directory, timeout, offline):
                 first = number == 1
                 checks, output = grade_workspace(workspace, first_batch=first, node_options=GRADER_FLAGS)
                 checks["observed test exit"] = turn["test_exits"][-1:] == [1 if first else 0]
-                if turn["test_on_final_tree"] is not None:
-                    checks["test ran on the final worktree of this turn"] = turn["test_on_final_tree"]
                 if not first:
                     checks["resumed the original session"] = turn["session_id"] == session
                 session = turn["session_id"]
                 turn["checks"] = checks
                 (directory / f"turn-{number}.tap").write_text(output, encoding="utf-8")
-                trial["failed_checks"].extend(f"turn {number}: {k}" for k, ok in checks.items() if not ok)
             else:
-                trial["status"] = "fail" if trial["failed_checks"] else "pass"
+                trial["status"] = "finished"
         if binary_digest(binary) != expected_digest:
             raise ValueError("executable changed during this trial")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
@@ -187,6 +215,7 @@ def run_trial(binary, expected_digest, directory, timeout, offline):
     trial["cost_cny"] = None
     if trial["status"] != "unscored" and turns and all(t["cost_cny"] is not None for t in turns):
         trial["cost_cny"] = sum(t["cost_cny"] for t in turns)
+    score_trial_checks(trial)
     write_json(directory / "result.json", trial)
     return trial
 
@@ -200,6 +229,9 @@ def binary_digest(path):
 
 
 def update_report(directory, report):
+    for trial in report["trials"].values():
+        if trial.get("turns") and "unverified_checks" not in trial:
+            score_trial_checks(trial)
     outcomes = {("pass", "pass"): "both_pass", ("fail", "pass"): "candidate_only",
                 ("pass", "fail"): "baseline_only", ("fail", "fail"): "both_fail"}
     counts = dict.fromkeys([*outcomes.values(), "unscored", "pending"], 0)
@@ -212,6 +244,10 @@ def update_report(directory, report):
             outcome = "pending"
         elif "unscored" in (old["status"], new["status"]):
             outcome = "unscored"
+            pair["reason"] = " | ".join(
+                f"{label} ({trial.get('reason') or trial.get('patch_error') or 'insufficient evidence'})"
+                for label, trial in (("baseline", old), ("candidate", new)) if trial["status"] == "unscored"
+            )
         elif not old.get("initial_tree") or old["initial_tree"] != new.get("initial_tree"):
             outcome = "unscored"
             pair["reason"] = "initial worktrees differ or could not be verified"
