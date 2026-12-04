@@ -54,6 +54,25 @@ python3 scripts/task-demo.py --control
 
 Ubuntu CI 自动执行 `--replay` 和 `--control`。复演在第一轮结束时要求接口和 CLI 的测试通过、receipt 调用方保持原样且对应测试失败。续聊完成后要求四项测试全部通过，用户未提交的注释、无关文件和原测试都保留下来。可以用 `python3 -m unittest discover -s scripts -p 'test_inventory_task.py'` 单独验证评分，包括测试全绿但用户注释丢失的反例。
 
+### 对照两个本地版本
+
+使用 Node.js 24、npm、Git 和 Python 3。构建 CLI 后，可以先让同一个二进制在两份独立工作区里跑一遍，验证完整流程。离线模式使用本地脚本回复，运行结束会打印报告目录。
+
+```sh
+python3 scripts/compare_inventory.py --baseline target/debug/deep-code --offline
+```
+
+比较实际能力时，准备两份固定的本地可执行文件，并在环境中设置 `DEEPSEEK_API_KEY`。以下命令会调用真实 DeepSeek。默认只跑一组，每组是两个版本各完成一项两轮任务。可用 `--runs 3` 重复三组，每组交替先跑旧版或候选版。
+
+```sh
+python3 scripts/compare_inventory.py --baseline /path/to/baseline/deep-code \
+  --candidate target/debug/deep-code --out eval-out/inventory-comparison
+```
+
+每次运行创建新的工作区、HOME 和会话，两个版本都用 `deepseek-flash`、`high`、相同的命令授权和每轮 24 步预算。默认每轮限时 180 秒，可通过 `--timeout` 一起调整。评分在两轮之间和续聊后分别检查工作树，核对实际执行测试的退出码。工具选择和编辑顺序由模型决定。
+
+`--out` 指定的目录必须尚未存在。总报告 `report.json` 记录二进制 SHA-256 和每次运行的结果。每份运行目录保留两轮原始事件、标准错误、独立测试输出、会话工作区，以及相对初始未提交状态的 `changes.patch`。
+
 ## 真实服务验证
 
 独立的 [Real services (canary)](./.github/workflows/service-canary.yml) 工作流每周运行，

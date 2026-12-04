@@ -54,13 +54,14 @@ def create(root):
     git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_DEFAULT_HASH="sha1",
                    GIT_AUTHOR_DATE="2025-01-01T00:00:00Z", GIT_COMMITTER_DATE="2025-01-01T00:00:00Z")
     def git(*args):
-        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args],
-                       cwd=root, check=True, stdout=subprocess.DEVNULL, env=git_env)
+        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                        "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args],
+                                       cwd=root, env=git_env)
     git("init","-q")
     git("add",".")
     git("commit","-qm","Inventory lookup fixture")
     (root / "src/receipt.mjs").write_bytes((LOCAL + FILES["src/receipt.mjs"]).encode("utf-8"))
+    return git("rev-parse", "HEAD").decode().strip()
 
 
 def grade_workspace(root, *, first_batch=False, node_options=()):
