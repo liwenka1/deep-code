@@ -630,10 +630,6 @@ fn copy_tree(
             Entry::Symlink if snapshot_can_capture_symlink() => {
                 #[cfg(unix)]
                 {
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|error| checkpoint_error("create snapshot parent", error))?;
-                    }
                     let link_target = fs::read_link(entry.path())
                         .map_err(|error| checkpoint_error("read snapshot symlink", error))?;
                     std::os::unix::fs::symlink(&link_target, &target)
@@ -646,14 +642,12 @@ fn copy_tree(
             // then is there something to put back.
             Entry::Symlink | Entry::Uncapturable => {}
             Entry::Dir => {
-                fs::create_dir_all(&target)
+                // WalkDir visits a directory before its children. Each staging
+                // directory is created once, including empty directories.
+                fs::create_dir(&target)
                     .map_err(|error| checkpoint_error("create snapshot subdir", error))?;
             }
             Entry::File => {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|error| checkpoint_error("create snapshot parent", error))?;
-                }
                 let bytes = copy_file_retrying(entry.path(), &target)
                     .map_err(|error| checkpoint_error("copy snapshot file", error))?;
                 logical_bytes = logical_bytes.saturating_add(bytes);
