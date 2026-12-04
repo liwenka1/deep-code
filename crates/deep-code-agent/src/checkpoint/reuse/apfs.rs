@@ -1,8 +1,11 @@
 //! Darwin's clone ID identifies a file's data stream. Permissions, flags, ACLs
 //! and named attributes (including resource forks) can differ on a full clone.
-use std::ffi::CStr;
+use cap_std::fs::Dir;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const STAT: u32 = libc::ATTR_CMN_CRTIME
     | libc::ATTR_CMN_MODTIME
@@ -11,6 +14,92 @@ const STAT: u32 = libc::ATTR_CMN_CRTIME
     | libc::ATTR_CMN_ACCESSMASK
     | libc::ATTR_CMN_FLAGS;
 const OPTIONAL: u32 = libc::ATTR_CMN_EXTENDED_SECURITY | libc::ATTR_CMN_FNDRINFO;
+
+// getattrlist(2) returns these fields in attribute-bit order with four-byte
+// alignment. GEN_COUNT is a kernel write generation for this inode; zero
+// means unsupported or mapped for writing. CTIME also tracks metadata changes.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct FileVersion {
+    bytes: u32,
+    returned: [u32; 5],
+    device: u32,
+    kind: u32,
+    created: [i64; 2],
+    modified: [i64; 2],
+    changed: [i64; 2],
+    generation: u32,
+    inode: u64,
+    pub(super) length: u64,
+}
+
+impl FileVersion {
+    fn read(fd: RawFd, name: Option<&CStr>, now: i64) -> Option<Self> {
+        const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
+            | libc::ATTR_CMN_DEVID
+            | libc::ATTR_CMN_OBJTYPE
+            | libc::ATTR_CMN_CRTIME
+            | libc::ATTR_CMN_MODTIME
+            | libc::ATTR_CMN_CHGTIME
+            | libc::ATTR_CMN_GEN_COUNT
+            | libc::ATTR_CMN_FILEID;
+        let mut request = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: COMMON,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: libc::ATTR_FILE_DATALENGTH,
+            forkattr: 0,
+        };
+        let mut result = Self::default();
+        let request = (&raw mut request).cast();
+        let buf = (&raw mut result).cast();
+        let size = size_of::<Self>();
+        let options = libc::FSOPT_ATTR_CMN_EXTENDED;
+        // The named form takes one readdir component at a pinned directory and
+        // never follows a link. The fd form stamps the file being compared.
+        let rc = unsafe {
+            match name {
+                Some(name) => libc::getattrlistat(
+                    fd,
+                    name.as_ptr(),
+                    request,
+                    buf,
+                    size,
+                    (options | libc::FSOPT_NOFOLLOW).into(),
+                ),
+                None => libc::fgetattrlist(fd, request, buf, size, options),
+            }
+        };
+        // Keep same-tick edits out of the cache even on a coarse clock. A
+        // recent timestamp or an incomplete reply takes the full comparison.
+        (rc == 0
+            && result.bytes as usize == size
+            && result.returned[0] == COMMON
+            && result.returned[3] == libc::ATTR_FILE_DATALENGTH
+            && result.generation != 0
+            && result.changed[0] < now)
+            .then_some(result)
+    }
+
+    pub(super) fn at_pair(live: &Dir, saved: &Dir, name: &OsStr) -> Option<[Self; 2]> {
+        let name = CString::new(name.as_bytes()).ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+        Some([
+            Self::read(live.as_raw_fd(), Some(&name), now)?,
+            Self::read(saved.as_raw_fd(), Some(&name), now)?,
+        ])
+    }
+
+    pub(super) fn open_pair(live: &File, saved: &File) -> Option<[Self; 2]> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+        Some([
+            Self::read(live.as_raw_fd(), None, now)?,
+            Self::read(saved.as_raw_fd(), None, now)?,
+        ])
+    }
+}
 
 fn attributes<'a>(
     file: &File,

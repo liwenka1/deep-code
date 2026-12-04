@@ -3,13 +3,21 @@
 //! to contain what the session originally captured.
 
 use super::*;
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{OpenOptions, OpenOptionsExt};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 
 #[cfg(target_os = "macos")]
 mod apfs;
+
+#[cfg(target_os = "macos")]
+type Pairs = std::collections::HashSet<[apfs::FileVersion; 2]>;
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+pub(super) struct VerifiedFiles {
+    snapshot: String,
+    pairs: Arc<Pairs>,
+}
 
 pub(super) fn match_previous(
     store: &CheckpointStore,
@@ -41,18 +49,38 @@ pub(super) fn match_previous(
         }
     }
     let live = crate::pinned_dir::open_canonical(&store.workspace).ok()?;
-    let bytes = matching_tree(&live, &saved, cancel)?;
+    let mut files = FileComparison::default();
+    #[cfg(target_os = "macos")]
+    if let Ok(verified) = store.verified_files.lock()
+        && verified.snapshot == name
+    {
+        files.previous = verified.pairs.clone();
+    }
+    let bytes = matching_tree(&live, &saved, cancel, &mut files)?;
     let published = store.open_storage().ok()?.open_dir_nofollow(name).ok()?;
-    (!cancel.is_cancelled() && crate::pinned_dir::same_directory(&saved, &published).ok()?)
-        .then_some(bytes)
+    if !crate::pinned_dir::same_directory(&saved, &published).ok()? || cancel.is_cancelled() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(mut verified) = store.verified_files.lock() {
+        *verified = VerifiedFiles {
+            snapshot: name.to_owned(),
+            pairs: Arc::new(files.confirmed),
+        };
+    }
+    Some(bytes)
 }
 
-fn matching_tree(live: &Dir, saved: &Dir, cancel: &CancellationToken) -> Option<u64> {
+fn matching_tree(
+    live: &Dir,
+    saved: &Dir,
+    cancel: &CancellationToken,
+    files: &mut FileComparison,
+) -> Option<u64> {
     let mut pending = vec![PathBuf::new()];
     let mut total = 0u64;
     let mut visited = 0;
     let mut saved_entries = 0;
-    let mut files = FileComparison::default();
     while let Some(path) = pending.pop() {
         let live = crate::pinned_dir::open_relative(live, &path).ok()?;
         let saved = crate::pinned_dir::open_relative(saved, &path).ok()?;
@@ -106,17 +134,21 @@ fn matching_tree(live: &Dir, saved: &Dir, cancel: &CancellationToken) -> Option<
 }
 
 fn open_file(dir: &Dir, name: &OsStr) -> Option<fs::File> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .follow(FollowSymlinks::No)
-        .custom_flags(libc::O_NONBLOCK);
-    Some(dir.open_with(name, &options).ok()?.into_std())
+    use rustix::fs::{Mode, OFlags, openat};
+    // `name` is one component returned by readdir on this pinned parent.
+    // NOFOLLOW and NONBLOCK still reject a substituted link or avoid waiting
+    // on a FIFO; the caller checks the opened file before reading.
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    Some(openat(dir, name, flags, Mode::empty()).ok()?.into())
 }
 
 #[derive(Default)]
 struct FileComparison {
     buffers: [Vec<u8>; 2],
+    #[cfg(target_os = "macos")]
+    previous: Arc<Pairs>,
+    #[cfg(target_os = "macos")]
+    confirmed: Pairs,
 }
 
 impl FileComparison {
@@ -128,6 +160,14 @@ impl FileComparison {
         cancel: &CancellationToken,
     ) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
+        #[cfg(target_os = "macos")]
+        if !self.previous.is_empty()
+            && let Some(pair) = apfs::FileVersion::at_pair(live, saved, name)
+            && self.previous.contains(&pair)
+        {
+            self.confirmed.insert(pair);
+            return Some(pair[0].length);
+        }
         let left = open_file(live, name)?;
         let right = open_file(saved, name)?;
         let a = left.metadata().ok()?;
@@ -142,9 +182,18 @@ impl FileComparison {
         }
         #[cfg(target_os = "macos")]
         {
+            // Sample the actual open files before proving equality. A later
+            // rename or write cannot seed the cache for a different revision.
+            let versions = apfs::FileVersion::open_pair(&left, &right);
             apfs::same_metadata(&left, &right)?;
             // Clone IDs are local to the volume that allocated the data.
-            if a.len() == 0 || (a.dev() == b.dev() && apfs::shared_data(&left, &right)) {
+            if a.dev() == b.dev() && apfs::shared_data(&left, &right) {
+                if let Some(pair) = versions {
+                    self.confirmed.insert(pair);
+                }
+                return Some(a.len());
+            }
+            if a.len() == 0 {
                 return Some(a.len());
             }
         }
@@ -250,8 +299,20 @@ mod tests {
         };
         set(b"aa");
         let (point, _) = store.snapshot_created("after_turn").unwrap();
+        let original = fs::File::open(&path).unwrap();
+        let copy = fs::File::open(store.storage_root.join(&point.0).join("file")).unwrap();
+        // The positive cache deliberately excludes the current clock tick.
+        if apfs::shared_data(&original, &copy) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
         let cancel = CancellationToken::new();
         assert_eq!(match_previous(&store, &point, &cancel), Some(14));
+        if apfs::shared_data(&original, &copy)
+            && let Some(pair) = apfs::FileVersion::open_pair(&original, &copy)
+        {
+            assert!(store.verified_files.lock().unwrap().pairs.contains(&pair));
+            assert_eq!(match_previous(&store, &point, &cancel), Some(14));
+        }
         set(b"bb");
         let SnapshotOutcome::Created { id, .. } =
             store.snapshot_after_turn(Some(&point), &cancel).unwrap()

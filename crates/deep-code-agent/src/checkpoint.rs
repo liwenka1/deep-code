@@ -152,6 +152,8 @@ pub struct CheckpointStore {
     /// time. Shared across clones (the runtime holds the store behind an `Arc`).
     oversized: Arc<AtomicBool>,
     low_space_warned: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    verified_files: Arc<std::sync::Mutex<reuse::VerifiedFiles>>,
 }
 
 impl CheckpointStore {
@@ -185,6 +187,8 @@ impl CheckpointStore {
             max_snapshots: DEFAULT_MAX_SNAPSHOTS,
             oversized: Arc::new(AtomicBool::new(false)),
             low_space_warned: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            verified_files: Default::default(),
         })
     }
 
