@@ -98,6 +98,12 @@ pub const DEFAULT_MAX_SNAPSHOTS: usize = 0;
 pub struct CheckpointId(pub String);
 
 impl CheckpointId {
+    /// Whether this round refers to a snapshot captured for an earlier round.
+    #[must_use]
+    pub fn reuses_snapshot(&self) -> bool {
+        self.storage_name() != self.0
+    }
+
     pub(crate) fn storage_name(&self) -> &str {
         match self.0.split_once('@') {
             Some((name, round))

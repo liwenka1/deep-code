@@ -416,6 +416,7 @@ text_ids! {
     RestoreBeforeTurn,
     RestoreAfterTurn,
     CheckpointLogicalSize,
+    CheckpointSharedLogicalSize,
     CheckpointSizeUnknown,
     CheckpointMeasureHint,
     StatusMeasuringCheckpoint,

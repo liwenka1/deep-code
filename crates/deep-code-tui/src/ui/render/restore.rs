@@ -50,7 +50,11 @@ pub(super) fn render_restore_picker(
             let size = preferred.map(|point| match point.logical_bytes {
                 Some(bytes) => tr_with(
                     lang,
-                    TextId::CheckpointLogicalSize,
+                    if point.id.reuses_snapshot() {
+                        TextId::CheckpointSharedLogicalSize
+                    } else {
+                        TextId::CheckpointLogicalSize
+                    },
                     &[("size", &format_size(bytes))],
                 ),
                 None if selected => tr(lang, TextId::CheckpointMeasureHint).to_owned(),

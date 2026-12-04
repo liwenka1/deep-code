@@ -265,6 +265,7 @@
   "RestoreBeforeTurn": "Before round {round} (legacy checkpoint)",
   "RestoreAfterTurn": "End of round {round}",
   "CheckpointLogicalSize": "{size} logical",
+  "CheckpointSharedLogicalSize": "shared snapshot · {size} logical",
   "CheckpointSizeUnknown": "size unrecorded",
   "CheckpointLowSpace": "The checkpoint volume has {mib} MiB available. Use /checkpoints to inspect sizes or set [checkpoints] max_snapshots in your global config to limit retention.",
   "CheckpointMeasureHint": "s to measure size",

@@ -15,7 +15,7 @@ fn restore_picker_labels_logical_size_and_distinguishes_unmeasured_history() {
     use deep_code_agent::{CheckpointId, RestorePoint, RestoreRound};
     use ratatui::{Terminal, backend::TestBackend};
 
-    let rounds = [Some(2_u64 << 30), Some(0), None]
+    let rounds = [Some(2_u64 << 30), Some(2_u64 << 30), Some(0), None]
         .into_iter()
         .enumerate()
         .map(|(index, logical_bytes)| {
@@ -25,7 +25,11 @@ fn restore_picker_labels_logical_size_and_distinguishes_unmeasured_history() {
                 prompt: Some("original question".into()),
                 image_count: 0,
                 checkpoints: vec![RestorePoint {
-                    id: CheckpointId(format!("after_turn_{round}")),
+                    id: if round == 2 {
+                        CheckpointId("after_turn_1@1234567890abcdef1234567890abcdef".into())
+                    } else {
+                        CheckpointId(format!("after_turn_{round}"))
+                    },
                     round,
                     before_turn: false,
                     logical_bytes,
@@ -48,7 +52,12 @@ fn restore_picker_labels_logical_size_and_distinguishes_unmeasured_history() {
         .iter()
         .map(|cell| cell.symbol())
         .collect();
-    for label in ["2.0 GiB logical", "0 B logical", "size unrecorded"] {
+    for label in [
+        "2.0 GiB logical",
+        "shared snapshot · 2.0 GiB logical",
+        "0 B logical",
+        "size unrecorded",
+    ] {
         assert!(screen.contains(label), "{screen}");
     }
 }
