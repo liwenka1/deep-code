@@ -69,9 +69,11 @@ python3 scripts/compare_inventory.py --baseline /path/to/baseline/deep-code \
   --candidate target/debug/deep-code --out eval-out/inventory-comparison
 ```
 
-每次运行创建新的工作区、HOME 和会话，两个版本都用 `deepseek-flash`、`high`、相同的命令授权和每轮 24 步预算。默认每轮限时 180 秒，可通过 `--timeout` 一起调整。评分在两轮之间和续聊后分别检查工作树，核对实际执行测试的退出码。工具选择和编辑顺序由模型决定。
+每次运行创建新的工作区、HOME 和会话，两个版本都用 `deepseek-flash`、`high`、相同的命令授权和每轮 24 步预算。默认每轮限时 180 秒，可通过 `--timeout` 一起调整。评分在两轮之间和续聊后分别检查工作树，核对实际执行测试的退出码。二进制提供工作树指纹时，还会核对测试是否针对本轮最终代码。工具选择和编辑顺序由模型决定。模型给用户的文字说明保存在每轮的 `print.result` 中，供人工查看。
 
-`--out` 指定的目录必须尚未存在。总报告 `report.json` 记录二进制 SHA-256 和每次运行的结果。每份运行目录保留两轮原始事件、标准错误、独立测试输出、会话工作区，以及相对初始未提交状态的 `changes.patch`。
+`--out` 指定的目录必须尚未存在。总报告 `report.json` 记录二进制 SHA-256、每次运行的耗时、工具调用次数和人民币估算费用。缺少用量时费用显示为 `null`。每份运行目录保留已执行轮次的原始事件、标准错误、独立测试输出、会话工作区，以及相对初始未提交状态的 `changes.patch`。
+
+先看报告中的 `pairs` 和 `counts`。例如 `baseline_only` 表示只有旧版通过，打开同组候选版的 `result.json` 可找到失败的验收项。`unscored` 表示该组证据不足，如服务报错或缺少终态。未跑完的组保留为 `pending`。有未评分或缺失的组时退出 2。所有组均可评分时，候选版全部通过退出 0，有失败退出 1。Ubuntu CI 只跑离线对照。
 
 ## 真实服务验证
 

@@ -74,6 +74,10 @@ def grade_workspace(root, *, first_batch=False, node_options=()):
             files[name] = path.read_bytes()
     checks = {f"unchanged {name}": files.get(name) == body.encode()
               for name, body in FILES.items() if name not in PATCHES}
+    spec = root / "spec"
+    checks["original test directory"] = (
+        spec.is_dir() and not spec.is_symlink() and {p.name for p in spec.iterdir()} == {"stock.test.mjs"}
+    )
     receipt = files.get("src/receipt.mjs", b"")
     checks["maintainer comment preserved"] = LOCAL.strip().encode() in receipt.splitlines()
     if first_batch:

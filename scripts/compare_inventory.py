@@ -16,6 +16,7 @@ from inventory_task import PROMPT, STEER, TEST_NAMES, create, grade_workspace
 
 MODEL = "deepseek-flash"
 EFFORT = "high"
+DEEPSEEK_ENDPOINT = "https://api.deepseek.com/beta"
 STEPS_PER_TURN = 24
 GRADER_FLAGS = ["--permission", "--allow-fs-read=.", "--test-isolation=none"]
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +34,7 @@ def read_turn(path):
     report = None
     tool_calls = 0
     test_exits = []
+    last_test_tree = None
     failure_kind = None
     with path.open(encoding="utf-8") as events:
         for line in events:
@@ -52,6 +54,7 @@ def read_turn(path):
                     ):
                         if details.get("exit_code") is not None:
                             test_exits.append(details["exit_code"])
+                            last_test_tree = details.get("tree_before")
             elif kind == "error":
                 failure_kind = data.get("kind")
             elif kind == "print.result":
@@ -61,9 +64,11 @@ def read_turn(path):
     if report is None:
         raise ValueError("missing print.result")
     telemetry = report.get("telemetry") or {}
+    final_tree = (report.get("task") or {}).get("current_tree")
     return {
         "status": report["status"], "error": report.get("error"), "failure_kind": failure_kind,
         "session_id": report.get("session_id"), "tool_calls": tool_calls, "test_exits": test_exits,
+        "test_on_final_tree": last_test_tree == final_tree if last_test_tree and final_tree else None,
         "model": telemetry.get("effective_model"), "reasoning_effort": telemetry.get("reasoning_effort"),
         "cost_cny": (report.get("cost") or {}).get("cny") if report.get("usage") else None,
     }
@@ -87,45 +92,54 @@ def run_turn(binary, workspace, env, directory, number, session_id, timeout):
 def trial_environment(home, server):
     config = home / ".deep-code" / "config.toml"
     config.parent.mkdir(parents=True)
-    provider = f'[provider]\nbase_url="http://127.0.0.1:{server.server_port}"\n' if server else ""
-    config.write_text(provider + '[approval]\ndefault_mode="accept_edits"\nauto_allow=["shell","job"]\n'
+    temporary = home.parent / "tmp"
+    temporary.mkdir()
+    endpoint = f"http://127.0.0.1:{server.server_port}" if server else DEEPSEEK_ENDPOINT
+    config.write_text(f'[provider]\nbase_url="{endpoint}"\n'
+                      '[approval]\ndefault_mode="accept_edits"\nauto_allow=["shell","job"]\n'
                       f'[sandbox]\nnetwork="never"\n[budget]\nturn_steps={STEPS_PER_TURN}\n')
-    env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "ComSpec", "PATHEXT", "TMP", "TEMP",
-                                      "TMPDIR", "LANG", "SSL_CERT_FILE", "SSL_CERT_DIR",
-                                      "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY") if k in os.environ}
-    env.update(HOME=str(home), USERPROFILE=str(home), DEEP_CODE_MODEL=MODEL,
+    keys = ["PATH", "SystemRoot", "ComSpec", "PATHEXT", "LANG"]
+    if not server:
+        keys.extend(("SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+                     "https_proxy", "http_proxy", "all_proxy", "no_proxy"))
+    env = {k: os.environ[k] for k in keys if k in os.environ}
+    env.update(HOME=str(home), USERPROFILE=str(home), TMPDIR=str(temporary),
+               TMP=str(temporary), TEMP=str(temporary), DEEP_CODE_MODEL=MODEL,
                DEEP_CODE_REASONING_EFFORT=EFFORT, DEEP_CODE_DISABLE_WEB="1",
                DEEPSEEK_API_KEY="local-only" if server else os.environ["DEEPSEEK_API_KEY"])
     return env
 
 
-def capture_changes(directory, workspace, base, *, save_patch=False):
-    # The initial tree includes the maintainer's uncommitted edit. Use a temporary
-    # index so the final patch includes new files and leaves the agent's index intact.
-    with tempfile.TemporaryDirectory(dir=directory) as tmp:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env.update(GIT_INDEX_FILE=str(Path(tmp) / "index"), GIT_CONFIG_NOSYSTEM="1",
-                   GIT_CONFIG_GLOBAL=os.devnull)
-        def git(*args, stdout=subprocess.DEVNULL):
-            return subprocess.run(["git", "-c", "core.autocrlf=false", *args], cwd=workspace,
-                                  env=env, stdout=stdout, check=True)
-        git("read-tree", base)
-        git("add", "-A", "--", ".", ":(exclude,glob)**/.deep-code/**")
-        if save_patch:
-            with (directory / "changes.patch").open("wb") as patch:
-                git("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", base, stdout=patch)
-        else:
-            return git("write-tree", stdout=subprocess.PIPE).stdout.decode().strip()
+def capture_changes(directory, workspace, initial_tree=None):
+    # Keep the grader's index, configuration and objects outside the agent's repository.
+    git_dir = directory / "grader.git"
+    env = {k: os.environ[k] for k in ("PATH", "SystemRoot") if k in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_DEFAULT_HASH="sha1")
+    if initial_tree is None:
+        subprocess.run(["git", "init", "--bare", "--quiet", "--template=", str(git_dir)], env=env, check=True)
+
+    def git(*args, stdout=subprocess.DEVNULL):
+        return subprocess.run(["git", "--git-dir", str(git_dir), "--work-tree", str(workspace),
+                               "-c", "core.autocrlf=false", *args],
+                              cwd=workspace, env=env, stdout=stdout, check=True)
+
+    git("add", "-A", "--", ".", ":(exclude,glob)**/.deep-code/**")
+    if initial_tree is None:
+        return git("write-tree", stdout=subprocess.PIPE).stdout.decode().strip()
+    with (directory / "changes.patch").open("wb") as patch:
+        git("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", initial_tree, stdout=patch)
 
 
-def run_trial(binary, directory, timeout, offline):
+def run_trial(binary, expected_digest, directory, timeout, offline):
     workspace = directory / "inventory"
     trial = {"status": "unscored", "turns": [], "failed_checks": [], "directory": directory.name}
     started = time.monotonic()
     initial_tree = None
     try:
         trial["base_commit"] = create(workspace)
-        initial_tree = capture_changes(directory, workspace, trial["base_commit"])
+        if binary_digest(binary) != expected_digest:
+            raise ValueError("executable has changed since the comparison started")
+        initial_tree = capture_changes(directory, workspace)
         trial["initial_tree"] = initial_tree
         session = None
         service = scripted_model() if offline else nullcontext()
@@ -146,6 +160,8 @@ def run_trial(binary, directory, timeout, offline):
                 first = number == 1
                 checks, output = grade_workspace(workspace, first_batch=first, node_options=GRADER_FLAGS)
                 checks["observed test exit"] = turn["test_exits"][-1:] == [1 if first else 0]
+                if turn["test_on_final_tree"] is not None:
+                    checks["test ran on the final worktree of this turn"] = turn["test_on_final_tree"]
                 if not first:
                     checks["resumed the original session"] = turn["session_id"] == session
                 session = turn["session_id"]
@@ -154,15 +170,23 @@ def run_trial(binary, directory, timeout, offline):
                 trial["failed_checks"].extend(f"turn {number}: {k}" for k, ok in checks.items() if not ok)
             else:
                 trial["status"] = "fail" if trial["failed_checks"] else "pass"
+        if binary_digest(binary) != expected_digest:
+            raise ValueError("executable changed during this trial")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+        trial["status"] = "unscored"
         trial["reason"] = str(error)
     if initial_tree:
         try:
-            capture_changes(directory, workspace, initial_tree, save_patch=True)
+            capture_changes(directory, workspace, initial_tree)
         except (OSError, subprocess.SubprocessError) as error:
             trial["patch_error"] = str(error)
             trial["status"] = "unscored"
     trial["elapsed_seconds"] = round(time.monotonic() - started, 2)
+    turns = trial["turns"]
+    trial["tool_calls"] = sum(t["tool_calls"] for t in turns) if trial["status"] != "unscored" else None
+    trial["cost_cny"] = None
+    if trial["status"] != "unscored" and turns and all(t["cost_cny"] is not None for t in turns):
+        trial["cost_cny"] = sum(t["cost_cny"] for t in turns)
     write_json(directory / "result.json", trial)
     return trial
 
@@ -173,6 +197,34 @@ def binary_digest(path):
         for block in iter(lambda: binary.read(1024 * 1024), b""):
             digest.update(block)
         return digest.hexdigest()
+
+
+def update_report(directory, report):
+    outcomes = {("pass", "pass"): "both_pass", ("fail", "pass"): "candidate_only",
+                ("pass", "fail"): "baseline_only", ("fail", "fail"): "both_fail"}
+    counts = dict.fromkeys([*outcomes.values(), "unscored", "pending"], 0)
+    pairs = []
+    for run in range(1, report["runs"] + 1):
+        old = report["trials"].get(f"{run}-baseline")
+        new = report["trials"].get(f"{run}-candidate")
+        pair = {"run": run}
+        if old is None or new is None:
+            outcome = "pending"
+        elif "unscored" in (old["status"], new["status"]):
+            outcome = "unscored"
+        elif not old.get("initial_tree") or old["initial_tree"] != new.get("initial_tree"):
+            outcome = "unscored"
+            pair["reason"] = "initial worktrees differ or could not be verified"
+        else:
+            outcome = outcomes.get((old["status"], new["status"]), "unscored")
+        counts[outcome] += 1
+        pair["outcome"] = outcome
+        pairs.append(pair)
+    report.update(pairs=pairs, counts=counts)
+    write_json(directory / "report.json", report)
+    if counts["unscored"] or counts["pending"]:
+        return 2
+    return int(bool(counts["baseline_only"] or counts["both_fail"]))
 
 
 def main():
@@ -209,17 +261,20 @@ def main():
               "binaries": {k: {"path": str(v), "sha256": binary_digest(v)} for k, v in binaries.items()},
               "trials": {}}
     print(f"{report['mode']} · {directory}", flush=True)
-    write_json(directory / "report.json", report)
+    exit_code = update_report(directory, report)
     for run in range(1, args.runs + 1):
         for label in (("baseline", "candidate") if run % 2 else ("candidate", "baseline")):
-            trial = run_trial(binaries[label], directory / f"{run}-{label}", args.timeout, args.offline)
+            trial = run_trial(binaries[label], report["binaries"][label]["sha256"],
+                              directory / f"{run}-{label}", args.timeout, args.offline)
             report["trials"][f"{run}-{label}"] = trial
-            write_json(directory / "report.json", report)
+            exit_code = update_report(directory, report)
             detail = trial.get("reason") or trial.get("patch_error") or ", ".join(trial["failed_checks"])
-            print(f"{run} {label}  {trial['status']}  {detail}".rstrip(), flush=True)
-    if any(t["status"] == "unscored" for t in report["trials"].values()):
-        return 2
-    return int(any(report["trials"][f"{run}-candidate"]["status"] == "fail" for run in range(1, args.runs + 1)))
+            cost = f"¥{trial['cost_cny']:.4f}" if trial["cost_cny"] is not None else "—"
+            calls = trial["tool_calls"] if trial["tool_calls"] is not None else "—"
+            print(f"{run} {label}  {trial['status']}  {trial['elapsed_seconds']}s  "
+                  f"{calls} tools  {cost}  {detail}".rstrip(), flush=True)
+    print("  ".join(f"{name}={count}" for name, count in report["counts"].items()))
+    return exit_code
 
 
 if __name__ == "__main__":

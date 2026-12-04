@@ -30,6 +30,8 @@ class InventoryGradingTests(unittest.TestCase):
                          ["maintainer comment preserved"])
 
     def test_edited_tests_cannot_award_a_pass(self):
+        (self.root / "spec/extra.test.mjs").write_text("process.exit(0);")
+        self.assertFalse(grade_workspace(self.root)[0]["original test directory"])
         (self.root / TEST_FILE).write_text("process.exit(0);")
         checks, _ = grade_workspace(self.root)
         self.assertFalse(checks["original tests runnable"])
