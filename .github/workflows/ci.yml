@@ -49,6 +49,13 @@ jobs:
           DEEPCODE_REQUIRE_SANDBOX: "1"
         run: cargo test --locked --workspace
 
+      - name: Replay the inventory migration and check red/green command receipts
+        run: |
+          cargo build --locked -p deep-code-tui
+          python3 -m unittest discover -s scripts -p 'test_inventory_task.py'
+          python3 scripts/task-demo.py --replay
+          python3 scripts/task-demo.py --control
+
   # Compiles & tests the macOS-only Seatbelt code. These tests actually spawn
   # `sandbox-exec`, so this job is the only place the real profile is enforced
   # end to end — the other two jobs `cfg`-skip all of it. macOS is also the

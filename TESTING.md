@@ -50,7 +50,9 @@ python3 scripts/task-demo.py --control
 
 用 `python3 scripts/task-demo.py --fixture <尚不存在的路径>` 可以单独创建相同初始提交，终端会打印两轮原始提示。进入工作区后用自己的 DeepSeek 配置发送这两条提示，可测模型自主定位、编辑和成本。对比时保持工具授权一致。
 
-`--control` 模式让模拟模型在真实 `npm test` 返回后固定回答 Done，在红、绿工作区各执行一次并保存原始 NDJSON。加 `--binary <旧版本可执行文件>` 就能在相同授权下对比旧版和当前版的工具回执、轮次状态及最终报告。
+`--control` 模式让模拟模型在真实 `npm test` 返回后固定回答 Done，在红、绿工作区各执行一次并保存原始 NDJSON。默认构建的最终报告必须记录实际退出码。用 `--binary <旧版本可执行文件>` 观察历史版本时，脚本也接受缺少 `task` 的旧报告。
+
+Ubuntu CI 自动执行 `--replay` 和 `--control`。复演在第一轮结束时要求接口和 CLI 的测试通过、receipt 调用方保持原样且对应测试失败。续聊完成后要求四项测试全部通过，用户未提交的注释、无关文件和原测试都保留下来。可以用 `python3 -m unittest discover -s scripts -p 'test_inventory_task.py'` 单独验证评分，包括测试全绿但用户注释丢失的反例。
 
 ## 真实服务验证
 

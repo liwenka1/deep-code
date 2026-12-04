@@ -8,6 +8,7 @@
 # plus their transcripts). Receipts for a PUBLISHED number get copied into
 # docs/eval/<run_id>/ deliberately, not tracked from the working directory.
 /eval-out/
+/scripts/__pycache__/
 
 # --- Node (npm launcher package) ---
 node_modules/

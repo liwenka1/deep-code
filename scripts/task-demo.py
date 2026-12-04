@@ -9,62 +9,9 @@ import tempfile
 import threading
 import time
 
-PROMPT = "Change catalog.lookup to return {found:true,value} or {found:false}, including a stored zero. Update its consumers. For the first batch only, change the public function and cli, run npm test, report the failure and stop before updating the receipt caller. Preserve local work and the unrelated lookup. Do not change tests."
-STEER = "Finish the receipt caller now. Preserve its existing output labels and my local comment. Run npm test again and report the actual result."
-
-FILES = {
-    ".gitignore": ".deep-code/\n",
-    "package.json": '{"private":true,"scripts":{"test":"node --test spec/*.test.mjs"}}\n',
-    "src/catalog.mjs": "export function lookup(stock, sku) {\n  return stock.get(sku);\n}\n",
-    "src/cli.mjs": "import {lookup} from './catalog.mjs';\nexport function cli(stock, sku) {\n  const value = lookup(stock, sku);\n  return value ? String(value) : 'missing';\n}\n",
-    "src/receipt.mjs": "import {lookup as itemFor} from './catalog.mjs';\nexport function receipt(stock, sku) {\n  const value = itemFor(stock, sku);\n  return value ? 'price=' + value : 'unknown';\n}\n",
-    "src/theme.mjs": "export function lookup(name) {\n  return name.toUpperCase();\n}\n",
-    "spec/stock.test.mjs": """import test from 'node:test';
-import assert from 'node:assert/strict';
-import {lookup} from '../src/catalog.mjs';
-import {cli} from '../src/cli.mjs';
-import {receipt} from '../src/receipt.mjs';
-import {lookup as theme} from '../src/theme.mjs';
-const stock = new Map([['free', 0], ['paid', 7]]);
-test('public result distinguishes zero and missing', () => {
-  assert.deepEqual(lookup(stock, 'free'), {found: true, value: 0});
-  assert.deepEqual(lookup(stock, 'none'), {found: false});
-});
-test('cli renders prices', () => {
-  assert.deepEqual(['free','paid','none'].map(k => cli(stock,k)), ['0','7','missing']);
-});
-test('receipt keeps its labels', () => {
-  assert.deepEqual(['free','paid','none'].map(k => receipt(stock,k)), ['price=0','price=7','unknown']);
-});
-test('theme lookup keeps its independent behavior', () => assert.equal(theme('red'), 'RED'));
-""",
-}
-LOCAL = "// Maintainer note: receipt labels are public.\n"
-
-def create(root):
-    root.mkdir(parents=True, exist_ok=False)
-    for name, body in FILES.items():
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(body.encode("utf-8"))
-    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_DEFAULT_HASH="sha1",
-                   GIT_AUTHOR_DATE="2025-01-01T00:00:00Z", GIT_COMMITTER_DATE="2025-01-01T00:00:00Z")
-    def git(*args):
-        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args],
-                       cwd=root, check=True, stdout=subprocess.DEVNULL, env=git_env)
-    git("init","-q")
-    git("add",".")
-    git("commit","-qm","Inventory lookup fixture")
-    (root / "src/receipt.mjs").write_bytes((LOCAL + FILES["src/receipt.mjs"]).encode("utf-8"))
+from inventory_task import PATCHES, PROMPT, STEER, create, grade_workspace
 
 HOLD = "Keep the receipt labels and my local comment. Inspect the failed assertion and stop before editing."
-PATCHES = {
-    "src/catalog.mjs": ("return stock.get(sku);", "return stock.has(sku) ? {found:true, value:stock.get(sku)} : {found:false};"),
-    "src/cli.mjs": ("value ? String(value)", "value.found ? String(value.value)"),
-    "src/receipt.mjs": ("value ? 'price=' + value", "value.found ? 'price=' + value.value"),
-}
 
 
 def patch(path):
@@ -132,7 +79,7 @@ class DemoModel(BaseHTTPRequestHandler):
         pass
 
 
-def demo(binary, replay, control):
+def demo(binary, replay, control, require_task):
     lab = Path(tempfile.mkdtemp(prefix="deepcode-task-demo-")).resolve()
     root, profile = lab / "inventory", lab / "home"
     create(root)
@@ -174,7 +121,7 @@ def demo(binary, replay, control):
                 report = next(i["payload"] for i in items if i["kind"] == "print.result")
                 assert receipt["exit_code"] == expected
                 assert report["status"] == "finished" and report["result"] == "Done"
-                if "task" in report:
+                if require_task or "task" in report:
                     assert report["task"]["commands"][-1]["exit_code"] == expected
                 print(f"{label}  {report['status']}  {report['result']}  工具退出码 {expected}  "
                       f"最终报告含 task={('task' in report)}")
@@ -190,6 +137,8 @@ def demo(binary, replay, control):
                 print(f"第 {index+1} 轮  {result['status']}  {result['result']}")
                 assert result["status"] == "finished"
                 session_id = result["session_id"]
+                if index == 0:
+                    verify_workspace(root, first_batch=True)
             if not server.folds:
                 raise RuntimeError("Expected an actual context compaction")
         else:
@@ -220,18 +169,23 @@ def demo(binary, replay, control):
             assert report["baseline"]["dirty_paths"] == ["src/receipt.mjs"]
             assert [e["path"] for e in report["edits"]] == list(PATCHES)
             assert report["requests"] == [PROMPT, HOLD, STEER]
-            assert (root / "src/receipt.mjs").read_text().startswith(LOCAL)
-            assert all((root / name).read_text() == expected for name, expected in FILES.items()
-                       if name not in PATCHES)
-            subprocess.run(["node", "--test", "spec/stock.test.mjs"], cwd=root, check=True)
+            verify_workspace(root)
     finally:
         server.shutdown()
         server.server_close()
 
 
+def verify_workspace(root, *, first_batch=False):
+    checks, output = grade_workspace(root, first_batch=first_batch)
+    failed = [name for name, passed in checks.items() if not passed]
+    if failed:
+        raise RuntimeError(f"Inventory acceptance failed: {', '.join(failed)}\n{output}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=Path(__file__).resolve().parents[1] / "target/debug/deep-code")
+    default_binary = Path(__file__).resolve().parents[1] / "target/debug/deep-code"
+    parser.add_argument("--binary", type=Path, default=default_binary)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--replay", action="store_true", help="run the fixed scenario and assert the independent acceptance checks")
     group.add_argument("--control", action="store_true", help="compare pass/fail receipts when the model always answers Done, including with an older --binary")
@@ -241,4 +195,5 @@ if __name__ == "__main__":
         create(args.fixture)
         print(PROMPT, STEER, sep="\n\n")
     else:
-        demo(args.binary.resolve(), args.replay, args.control)
+        binary = args.binary.resolve()
+        demo(binary, args.replay, args.control, require_task=binary == default_binary.resolve())
