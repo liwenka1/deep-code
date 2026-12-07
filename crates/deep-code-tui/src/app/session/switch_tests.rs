@@ -129,13 +129,20 @@ async fn restore_lists_the_round_and_switches_to_an_independently_resumable_work
 
     let fork_id = deep_code_agent::SessionId::parse(app.session_id.as_deref().unwrap()).unwrap();
     let fork_store = JsonSessionStore::for_pinned_workspace(&app.workspace).unwrap();
-    let fork = fork_store.load(&fork_id).unwrap();
-    let mut resumed = App::launch(LaunchConfig {
-        workspace: Some(app.workspace.clone()),
-        resume: Some(fork),
-        ..Default::default()
-    })
-    .unwrap();
+    let fork_workspace = app.workspace.clone();
+    let reopen = || {
+        App::launch(LaunchConfig {
+            workspace: Some(fork_workspace.clone()),
+            resume: Some(fork_store.load(&fork_id).unwrap()),
+            ..Default::default()
+        })
+    };
+    let busy = reopen()
+        .err()
+        .expect("the restored workspace already has an active writer");
+    assert!(busy.to_string().contains("already open for writing"));
+    app.stop_current_runtime().await;
+    let mut resumed = reopen().unwrap();
     assert_eq!(resumed.session_id, app.session_id);
     assert!(
         resumed
@@ -156,7 +163,6 @@ async fn restore_lists_the_round_and_switches_to_an_independently_resumable_work
         source.entries[1..]
     );
     resumed.stop_current_runtime().await;
-    app.stop_current_runtime().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
