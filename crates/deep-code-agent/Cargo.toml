@@ -23,7 +23,7 @@ schemars = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive", "rc"] }
 # Session HMACs cover re-serialized records, including f64 cost totals.
 # Parsing must preserve those bits or our own saved records fail verification.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 similar = "2"
 thiserror = "2"
 tempfile = "3"

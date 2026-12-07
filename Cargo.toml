@@ -14,6 +14,9 @@ rust-version = "1.96"
 license = "MIT"
 repository = "https://github.com/liwenka1/deep-code"
 
+[workspace.dependencies]
+serde_json = "1.0.157"
+
 # Keep source locations in dev/test backtraces. For a debugger session with
 # local variables, build with CARGO_PROFILE_DEV_DEBUG=2.
 [profile.dev]

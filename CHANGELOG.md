@@ -6,6 +6,7 @@ Entries marked **Security:** change security-relevant behavior.
 
 ## [Unreleased]
 
+- **Security:** Updated `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 - **Breaking:** Removed the `auto` permission mode and its Flash approval requests. The available modes are `default`, `accept_edits`, and `yolo`.
   Press `F2` followed by `F7` to confirm YOLO, or `Shift+Tab` again to return to `default`.
   Replace explicit CLI and GitHub Bot `auto` arguments, including callers pinned to older Bot workflow refs that install the CLI from npm `latest`.
