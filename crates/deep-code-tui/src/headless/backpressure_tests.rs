@@ -169,6 +169,7 @@ fn signals_interrupt_blocked_diagnostics_and_cancel_notices() {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "headless::backpressure_tests::signals_interrupt_blocked_diagnostics_and_cancel_notices", "--nocapture"])
                 .env(CHILD, phase)
+                .env("DEEPSEEK_API_KEY", "fixture-key")
                 .current_dir(workspace.path())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

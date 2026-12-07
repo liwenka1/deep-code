@@ -26,11 +26,13 @@ pub use output::OutputFormat;
 use crate::interrupt::signal_is_ignored;
 use crate::interruptible_output::{Output, stderr_writer};
 use deep_code_agent::CancellationToken;
+#[cfg(test)]
+use deep_code_agent::SessionStore;
 use std::collections::HashMap;
 
 use deep_code_agent::{
     AgentConfig, JsonSessionStore, PermissionMode, RuntimeEvent, SessionId, SessionRecord,
-    SessionStore, launch_runtime, neutralize_display_text,
+    launch_runtime, neutralize_display_text,
 };
 
 use crate::cli::{PrintArgs, StartupIntent, program_name};
@@ -80,83 +82,115 @@ pub async fn run_print(args: PrintArgs) -> i32 {
         Ok(stdout) => stdout,
         Err(_) => return EXIT_FAILURE,
     };
-    let interruption = interrupted.cancelled();
-    tokio::pin!(interruption);
-    let mut config_error_deadline = None;
-    let code = run_with_diagnostics(
-        args,
-        &diagnostics,
-        &stdout,
-        &interrupted,
-        &mut interruption,
-        &mut config_error_deadline,
-    )
-    .await;
-    if interrupted.is_cancelled() {
-        return EXIT_INTERRUPT;
-    }
-    if code == EXIT_TIMEOUT && config_error_deadline.is_none() {
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_millis(200), diagnostics.flush()).await;
-        return if interrupted.is_cancelled() {
-            EXIT_INTERRUPT
-        } else {
-            code
-        };
+    let started = std::time::Instant::now();
+    let (prompt, launched) = match prepare_print(&args, &diagnostics, &interrupted).await {
+        Ok(ready) => ready,
+        Err(error) => {
+            let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_secs(
+                effective_headless_timeout_secs(args.timeout_secs),
+            ));
+            return report_startup_error(
+                error,
+                args.output,
+                &diagnostics,
+                &stdout,
+                &interrupted,
+                started,
+                deadline,
+            )
+            .await;
+        }
+    };
+    run_turn(args, prompt, launched, &diagnostics, &stdout, &interrupted).await
+}
+
+enum StartupError {
+    Failed(String),
+    Usage(String),
+    Interrupted,
+}
+
+async fn report_startup_error(
+    error: StartupError,
+    format: OutputFormat,
+    diagnostics: &Diagnostics,
+    stdout: &Output,
+    interrupted: &CancellationToken,
+    started: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+) -> i32 {
+    let (code, status, message) = match error {
+        StartupError::Failed(message) => (EXIT_FAILURE, "error", message),
+        StartupError::Usage(message) => (EXIT_USAGE, "error", message),
+        StartupError::Interrupted => (
+            EXIT_INTERRUPT,
+            "cancelled",
+            "interrupted before the turn".into(),
+        ),
+    };
+    emit(diagnostics, "error", &message);
+    let report = output::PrintReport {
+        status,
+        task: Default::default(),
+        result: String::new(),
+        reasoning: String::new(),
+        error: Some(message),
+        session_id: None,
+        denied_approvals: 0,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        cost: None,
+        usage: None,
+        telemetry: None,
+    };
+    let output = if code == EXIT_INTERRUPT {
+        stdout.cleanup()
+    } else {
+        stdout.with_deadline(deadline)
+    };
+    if let Err(error) = output
+        .send(&output::encode_report(&report, format, None))
+        .await
+    {
+        emit(diagnostics, "output error", &error.to_string());
     }
     tokio::select! {
         biased;
         () = interrupted.cancelled() => EXIT_INTERRUPT,
-        () = sleep_until(config_error_deadline) => EXIT_TIMEOUT,
+        () = sleep_until(deadline) => EXIT_TIMEOUT,
         () = diagnostics.flush() => code,
     }
 }
 
-async fn run_with_diagnostics(
-    args: PrintArgs,
+async fn prepare_print(
+    args: &PrintArgs,
     diagnostics: &Diagnostics,
-    stdout: &Output,
     interrupted_token: &CancellationToken,
-    interruption: &mut (impl std::future::Future<Output = ()> + Unpin),
-    config_error_deadline: &mut Option<std::time::Instant>,
-) -> i32 {
-    let started = std::time::Instant::now();
+) -> Result<(String, deep_code_agent::LaunchedRuntime), StartupError> {
     let has_positional = args
         .prompt
         .as_deref()
         .is_some_and(|text| !text.trim().is_empty());
-    let piped = match crate::startup::blocking_io(interrupted_token, move || {
+    let piped = crate::startup::blocking_io(interrupted_token, move || {
         input::read_piped_stdin(has_positional)
     })
     .await
-    {
-        Ok(piped) => piped,
-        Err(_) => return EXIT_INTERRUPT,
-    };
-    let Some(prompt) = input::compose_prompt(args.prompt.as_deref(), piped.as_deref()) else {
-        diagnostics.line(format!(
-            "nothing to run: pass a prompt (`{} -p \"…\"`) or pipe one on stdin",
-            program_name()
-        ));
-        return EXIT_USAGE;
-    };
+    .map_err(|_| StartupError::Interrupted)?;
+    let prompt =
+        input::compose_prompt(args.prompt.as_deref(), piped.as_deref()).ok_or_else(|| {
+            StartupError::Usage(format!(
+                "nothing to run: pass a prompt ({} -p \"…\") or pipe one on stdin",
+                program_name()
+            ))
+        })?;
 
-    let workspace = match std::env::current_dir() {
-        Ok(workspace) => workspace,
-        Err(error) => {
-            diagnostics.line(format!("failed to resolve workspace: {error}"));
-            return EXIT_FAILURE;
-        }
-    };
+    let workspace = std::env::current_dir()
+        .map_err(|error| StartupError::Failed(format!("failed to resolve workspace: {error}")))?;
     let config_workspace = workspace.clone();
-    let loaded = match crate::startup::blocking_io(interrupted_token, move || {
+    let loaded = crate::startup::blocking_io(interrupted_token, move || {
         AgentConfig::load(&config_workspace)
     })
     .await
-    {
-        Ok(loaded) => loaded,
-        Err(_) => return EXIT_INTERRUPT,
-    };
+    .map_err(|_| StartupError::Interrupted)?;
     // Sanitized for the same reason `trace_to_stderr` below is: under `-p`
     // stderr is a real terminal (`redirect_stderr_to_log` runs only from
     // `ui::run`). These interpolate `provider.base_url` and friends read out of
@@ -168,58 +202,24 @@ async fn run_with_diagnostics(
     for warning in loaded.report.warnings_in(deep_code_agent::Lang::En) {
         emit(diagnostics, "config", &warning);
     }
-    if let Err(error) = loaded.config.resolved_model() {
-        let message = error.to_string();
-        emit(diagnostics, "config", &message);
-        let report = output::PrintReport {
-            status: "error",
-            task: Default::default(),
-            result: String::new(),
-            reasoning: String::new(),
-            error: Some(message),
-            session_id: None,
-            denied_approvals: 0,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            cost: None,
-            usage: None,
-            telemetry: None,
-        };
-        let bytes = output::encode_report(&report, args.output, None);
-        let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_secs(
-            effective_headless_timeout_secs(args.timeout_secs),
-        ));
-        // Share the error report's budget with the final stderr flush.
-        *config_error_deadline = deadline;
-        if let Err(error) = stdout.with_deadline(deadline).send(&bytes).await {
-            if deadline_reached(deadline) {
-                diagnostics.line("timeout while writing the configuration error report");
-                return EXIT_TIMEOUT;
-            }
-            emit(diagnostics, "output error", &error.to_string());
-        }
-        return EXIT_FAILURE;
+    loaded
+        .config
+        .resolved_model()
+        .map_err(|error| StartupError::Failed(error.to_string()))?;
+    let resume =
+        resolve_resume_record(&args.intent, &workspace, diagnostics, interrupted_token).await?;
+    const MISSING_KEY: &str = "headless mode needs a DeepSeek API key: set DEEPSEEK_API_KEY, or store one once via `/apikey` in the interactive TUI";
+    if loaded.config.api_key.is_none() {
+        return Err(StartupError::Failed(MISSING_KEY.into()));
     }
-
-    let resume = match resolve_resume_record(
-        &args.intent,
-        &workspace,
-        &mut *interruption,
-        diagnostics,
-        interrupted_token,
-    )
-    .await
-    {
-        Ok(resume) => resume,
-        Err(code) => return code,
-    };
     // Drain startup diagnostics interruptibly before starting initialization.
     if tokio::select! {
         biased;
-        () = &mut *interruption => true,
+        () = interrupted_token.cancelled() => true,
         () = diagnostics.flush() => false,
     } {
         diagnostics.line("interrupted before initialization");
-        return EXIT_INTERRUPT;
+        return Err(StartupError::Interrupted);
     }
 
     // Skill/configuration reads can block. Keep polling the signal receivers
@@ -241,7 +241,7 @@ async fn run_with_diagnostics(
         tokio::task::spawn_blocking(move || launch_runtime(&config, roots, resume));
     let launched = tokio::select! {
         biased;
-        () = &mut *interruption => {
+        () = interrupted_token.cancelled() => {
             // If this caller stays alive, clean up a runtime that finishes
             // after cancellation. The CLI itself exits with 130 immediately.
             tokio::spawn(async move {
@@ -250,17 +250,15 @@ async fn run_with_diagnostics(
                 }
             });
             diagnostics.line("interrupted: cancelling initialization");
-            return EXIT_INTERRUPT;
+            return Err(StartupError::Interrupted);
         }
         result = &mut initializing => match result {
             Ok(Ok(launched)) => launched,
             Ok(Err(error)) => {
-                emit(diagnostics, "config", &error.to_string());
-                return EXIT_FAILURE;
+                return Err(StartupError::Failed(error.to_string()));
             }
             Err(error) => {
-                diagnostics.line(format!("runtime initialization failed: {error}"));
-                return EXIT_FAILURE;
+                return Err(StartupError::Failed(format!("runtime initialization failed: {error}")));
             }
         },
     };
@@ -273,12 +271,8 @@ async fn run_with_diagnostics(
         emit(diagnostics, "warning", warning);
     }
     if launched.offline {
-        diagnostics.line(
-            "headless mode needs a DeepSeek API key: set DEEPSEEK_API_KEY, or store one once \
-             via `/apikey` in the interactive TUI",
-        );
         launched.shutdown().await;
-        return EXIT_FAILURE;
+        return Err(StartupError::Failed(MISSING_KEY.into()));
     }
     if let Some(mode) = args.permission_mode {
         launched.permission_mode.set(mode);
@@ -306,22 +300,14 @@ async fn run_with_diagnostics(
 
     if tokio::select! {
         biased;
-        () = &mut *interruption => true,
+        () = interrupted_token.cancelled() => true,
         () = diagnostics.flush() => false,
     } {
         launched.shutdown().await;
-        return EXIT_INTERRUPT;
+        return Err(StartupError::Interrupted);
     }
 
-    run_turn(
-        args,
-        prompt,
-        launched,
-        diagnostics,
-        stdout,
-        interrupted_token,
-    )
-    .await
+    Ok((prompt, launched))
 }
 
 async fn run_turn(
@@ -652,26 +638,24 @@ fn trace_to_stderr(
 }
 
 /// Resolve which stored session (if any) this run continues.
-/// `Err` carries the process exit code.
 async fn resolve_resume_record(
     intent: &StartupIntent,
     workspace: &std::path::Path,
-    interruption: impl std::future::Future<Output = ()>,
     diagnostics: &Diagnostics,
     interrupted: &CancellationToken,
-) -> Result<Option<SessionRecord>, i32> {
+) -> Result<Option<SessionRecord>, StartupError> {
     match intent {
         StartupIntent::New => Ok(None),
-        StartupIntent::ResumePicker => {
-            diagnostics
-                .line("the session picker is interactive; use `--resume <id>` (or `-c`) with -p");
-            Err(EXIT_USAGE)
-        }
+        StartupIntent::ResumePicker => Err(StartupError::Usage(
+            "the session picker is interactive; use `--resume <id>` (or `-c`) with -p".into(),
+        )),
         StartupIntent::ContinueLatest => {
-            let store = open_store(workspace, diagnostics, interrupted).await?;
+            let store = open_store(workspace, interrupted).await?;
             diagnostics.line("scanning saved sessions… (Ctrl+C to cancel)");
             let listed = match crate::session_scan::SessionScan::start(store) {
-                Ok(scan) => crate::session_scan::wait_with_interrupt(scan, interruption).await,
+                Ok(scan) => {
+                    crate::session_scan::wait_with_interrupt(scan, interrupted.cancelled()).await
+                }
                 Err(error) => Err(error),
             };
             match listed {
@@ -687,33 +671,34 @@ async fn resolve_resume_record(
                         .find(crate::startup::has_user_message))
                 }
                 Err(deep_code_agent::SessionStoreError::Cancelled) => {
-                    diagnostics.line("session scan cancelled");
-                    Err(EXIT_INTERRUPT)
+                    Err(StartupError::Interrupted)
                 }
-                Err(error) => {
-                    diagnostics.line(format!("cannot list sessions: {error}"));
-                    Err(EXIT_FAILURE)
-                }
+                Err(error) => Err(StartupError::Failed(format!(
+                    "cannot list sessions: {error}"
+                ))),
             }
         }
         StartupIntent::ResumeId(id) => {
-            let store = open_store(workspace, diagnostics, interrupted).await?;
+            let store = open_store(workspace, interrupted).await?;
             let session_id = match SessionId::parse(id) {
                 Ok(session_id) => session_id,
                 Err(error) => {
-                    diagnostics.line(format!("invalid session id '{id}': {error}"));
-                    return Err(EXIT_FAILURE);
+                    return Err(StartupError::Failed(format!(
+                        "invalid session id '{id}': {error}"
+                    )));
                 }
             };
-            let loaded = crate::startup::blocking_io(interrupted, move || store.load(&session_id))
-                .await
-                .map_err(|_| EXIT_INTERRUPT)?;
+            let cancel = interrupted.clone();
+            let loaded = crate::startup::blocking_io(interrupted, move || {
+                store.load_cancellable(&session_id, &cancel)
+            })
+            .await
+            .map_err(|_| StartupError::Interrupted)?;
             match loaded {
                 Ok(record) => Ok(Some(record)),
-                Err(error) => {
-                    diagnostics.line(format!("cannot resume '{id}': {error}"));
-                    Err(EXIT_FAILURE)
-                }
+                Err(error) => Err(StartupError::Failed(format!(
+                    "cannot resume '{id}': {error}"
+                ))),
             }
         }
     }
@@ -721,19 +706,15 @@ async fn resolve_resume_record(
 
 async fn open_store(
     workspace: &std::path::Path,
-    diagnostics: &Diagnostics,
     interrupted: &CancellationToken,
-) -> Result<JsonSessionStore, i32> {
+) -> Result<JsonSessionStore, StartupError> {
     let workspace = workspace.to_path_buf();
     crate::startup::blocking_io(interrupted, move || {
         JsonSessionStore::for_workspace(workspace)
     })
     .await
-    .map_err(|_| EXIT_INTERRUPT)?
-    .map_err(|error| {
-        diagnostics.line(format!("session storage unavailable: {error}"));
-        EXIT_FAILURE
-    })
+    .map_err(|_| StartupError::Interrupted)?
+    .map_err(|error| StartupError::Failed(format!("session storage unavailable: {error}")))
 }
 
 /// Total future for the optional wall-clock deadline; pends forever when no
