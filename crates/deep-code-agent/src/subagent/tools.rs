@@ -365,6 +365,12 @@ impl Tool for AgentTool {
         // (now-finished) child's state.
         cx.report_spend(cancel_handle.session_spend().await);
 
+        let receipts = crate::task_evidence::ChildReceipts::from_evidence(
+            cancel_handle
+                .recorded_task_evidence(&tokio_util::sync::CancellationToken::new())
+                .await,
+        );
+
         // Recover a poisoned lock rather than stranding this record as a zombie
         // Running entry: a prior panic under the lock must not block finalize.
         let mut manager = self
@@ -372,34 +378,43 @@ impl Tool for AgentTool {
             .manager
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match outcome {
+        let (mut output, record) = match outcome {
             Ok((text, steps)) => {
                 let record = manager
                     .finalize_success(&agent_id, text.clone(), steps)
                     .map_err(tool_error)?;
-                let mut output = ToolOutput::text(text);
-                output.details = Some(json!({
-                    "agent_id": record.agent_id,
-                    "name": record.name,
-                    "role": record.role,
-                    "status": record.status.as_str(),
-                    "steps": record.steps_taken,
-                    "structured": record.structured,
-                }));
-                Ok(output)
+                (ToolOutput::text(text), record)
             }
-            Err((_, message, _)) if message == "cancelled" => {
-                let _ = manager.mark_cancelled(&agent_id);
-                Ok(ToolOutput::soft_error("sub-agent cancelled"))
+            Err((steps, message, _)) if message == "cancelled" => {
+                manager
+                    .update(&agent_id, |record| record.steps_taken = steps)
+                    .map_err(tool_error)?;
+                let record = manager.mark_cancelled(&agent_id).map_err(tool_error)?;
+                (ToolOutput::soft_error("sub-agent cancelled"), record)
             }
             Err((steps, message, partial)) => {
-                let _ = manager.finalize_failure(&agent_id, message.clone(), steps);
-                Ok(ToolOutput::soft_error(format!(
-                    "sub-agent failed: {message}{}",
-                    partial_report_suffix(partial.as_deref())
-                )))
+                let record = manager
+                    .finalize_failure(&agent_id, message.clone(), steps)
+                    .map_err(tool_error)?;
+                (
+                    ToolOutput::soft_error(format!(
+                        "sub-agent failed: {message}{}",
+                        partial_report_suffix(partial.as_deref())
+                    )),
+                    record,
+                )
             }
-        }
+        };
+        output.details = Some(json!({
+            "agent_id": record.agent_id,
+            "name": record.name,
+            "role": record.role,
+            "status": record.status.as_str(),
+            "steps": record.steps_taken,
+            "structured": record.structured,
+            "child_receipts": receipts,
+        }));
+        Ok(output)
     }
 }
 

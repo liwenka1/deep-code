@@ -271,6 +271,21 @@ impl Exporter<'_> {
             let (relative, _) = self.spill(&path, SourceKind::Content, expected)?;
             storage["path"] = path_value(&relative);
         }
+        if let Some(commands) = details
+            .pointer_mut("/child_receipts/commands")
+            .and_then(Value::as_array_mut)
+        {
+            for command in commands {
+                if let Some(logs) = command.get_mut("logs").and_then(Value::as_array_mut) {
+                    for log in logs {
+                        if let Some(raw) = log.as_str() {
+                            let (relative, _) = self.spill(raw, SourceKind::Stream, None)?;
+                            *log = path_value(&relative);
+                        }
+                    }
+                }
+            }
+        }
         for name in ["stdout", "stderr"] {
             if let Some(spill) = details
                 .get_mut(name)

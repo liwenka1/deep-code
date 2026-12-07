@@ -86,10 +86,12 @@ None.
         }
     }
 
-    /// First request: one read-only tool call; afterwards: the canonical
-    /// report. Exercises a child that does real tool work before reporting.
+    /// A child that performs one tool call and then reports the configured finish reason.
     struct OneCallThenReportClient {
         calls: AtomicUsize,
+        tool: &'static str,
+        arguments: &'static str,
+        finish: &'static str,
     }
 
     #[async_trait::async_trait]
@@ -104,6 +106,7 @@ None.
 
         async fn stream_chat(&self, _request: ChatRequest) -> AgentResult<AgentEventStream> {
             let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let (tool, arguments, finish) = (self.tool, self.arguments, self.finish);
             let stream = try_stream! {
                 if first {
                     yield AgentEvent::ToolCallDelta {
@@ -112,8 +115,8 @@ None.
                             id: Some("probe_call_1".to_string()),
                             call_type: Some("function".to_string()),
                             function: Some(FunctionCallDelta {
-                                name: Some("list_dir".to_string()),
-                                arguments: Some(r#"{"path":"."}"#.to_string()),
+                                name: Some(tool.into()),
+                                arguments: Some(arguments.into()),
                             }),
                         },
                     };
@@ -122,7 +125,7 @@ None.
                         text: "### SUMMARY\nok\n\n### EVIDENCE\nNone.\n\n### CHANGES\nNone.\n\n### RISKS\nNone.\n\n### BLOCKERS\nNone.\n".to_string(),
                     };
                 }
-                yield AgentEvent::finish(if first { "tool_calls" } else { "stop" });
+                yield AgentEvent::finish(if first { "tool_calls" } else { finish });
             };
             Ok(Box::pin(stream))
         }
@@ -338,6 +341,61 @@ None.
         }
     }
 
+    #[tokio::test]
+    async fn child_edit_receipts_survive_both_success_and_incomplete_reports() {
+        for finish in ["stop", "length"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut registry = ToolRegistry::new();
+            let client = Arc::new(OneCallThenReportClient {
+                calls: AtomicUsize::new(0),
+                tool: "write_file",
+                arguments: r#"{"path":"receipt.txt","content":"observed"}"#,
+                finish,
+            });
+            let config = AgentConfig {
+                default_permission_mode: crate::PermissionMode::AcceptEdits,
+                ..AgentConfig::builtin()
+            };
+            let services = attach_subagent_tools(
+                &mut registry,
+                client,
+                config,
+                dir.path().to_path_buf(),
+                CancellationToken::new(),
+            );
+            services
+                .permission_mode
+                .set(crate::PermissionMode::AcceptEdits);
+            let result = registry
+                .run_tool_call(
+                    agent_call("dispatch", "write a file", "implementer"),
+                    Some(ApprovalDecision::Approved),
+                )
+                .await
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let details = result.details.unwrap();
+            assert_eq!(
+                std::fs::read(dir.path().join("receipt.txt")).unwrap(),
+                b"observed"
+            );
+            assert_eq!(
+                details["status"],
+                if finish == "stop" {
+                    "completed"
+                } else {
+                    "failed"
+                }
+            );
+            assert_eq!(details["child_receipts"]["edits"][0]["path"], "receipt.txt");
+            assert_eq!(
+                details["child_receipts"]["edits"][0]["source"]["call_id"],
+                "probe_call_1"
+            );
+        }
+    }
+
     /// A child's tool calls stream one progress line each into the parent's
     /// ToolCallProgress channel, so a long child run shows live activity.
     #[tokio::test]
@@ -345,6 +403,9 @@ None.
         let dir = tempfile::tempdir().unwrap();
         let client = Arc::new(OneCallThenReportClient {
             calls: AtomicUsize::new(0),
+            tool: "list_dir",
+            arguments: r#"{"path":"."}"#,
+            finish: "stop",
         });
         let cancel = CancellationToken::new();
         let mut registry = ToolRegistry::new();

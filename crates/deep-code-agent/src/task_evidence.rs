@@ -9,6 +9,10 @@ use crate::session_entry::{EntryKind, SessionEntry, ToolExchange};
 use crate::text_util::truncate_chars;
 use crate::{ToolResultStatus, TurnId};
 
+mod delegated;
+pub use delegated::AgentCallSource;
+pub(crate) use delegated::ChildReceipts;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,6 +47,9 @@ pub struct CallSource {
     pub call_id: String,
     pub turn_id: Option<TurnId>,
     pub tool: String,
+    /// Parent transcript location for an observation made inside an agent call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_call: Option<AgentCallSource>,
     /// Target named by an unresolved call, when available from its arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
@@ -121,6 +128,7 @@ impl TaskEvidence {
             turn_id: entry.turn_id.clone(),
             tool: tool.to_owned(),
             target: None,
+            parent_agent_call: None,
         };
         let result = exchange.result.as_ref();
         if result.is_none() {
@@ -136,6 +144,10 @@ impl TaskEvidence {
         let details = result
             .and_then(|r| r.details.as_ref())
             .unwrap_or(&Value::Null);
+        if tool == "agent" {
+            self.observe_agent(details, source());
+            return;
+        }
         if matches!(tool, "write_file" | "apply_patch")
             && details["unchanged"] != true
             && result.is_some_and(|r| r.status == ToolResultStatus::Success)
@@ -220,10 +232,11 @@ impl TaskEvidence {
             source: source(),
         };
         if !started
-            && let Some(existing) = self
-                .commands
-                .iter_mut()
-                .find(|cmd| cmd.job_id.is_some() && cmd.job_id.as_deref() == job_id)
+            && let Some(existing) = self.commands.iter_mut().find(|cmd| {
+                cmd.source.parent_agent_call.is_none()
+                    && cmd.job_id.is_some()
+                    && cmd.job_id.as_deref() == job_id
+            })
         {
             observed.later_edit = existing.later_edit;
             observed.command.clone_from(&existing.command);
@@ -261,7 +274,7 @@ impl TaskEvidence {
             .iter()
             .rev()
             .take(5)
-            .map(|c| (&c.tool, &c.call_id, &c.target))
+            .map(|c| (&c.tool, c.reference(), &c.target))
             .collect();
         let goal = self.requests.first().map(|s| truncate_chars(s, 260));
         let latest_request = self
@@ -277,7 +290,7 @@ impl TaskEvidence {
                 let c = &self.commands[p.command_index];
                 (
                     truncate_chars(&c.command, 140),
-                    &c.source.call_id,
+                    c.source.reference(),
                     &p.reason,
                 )
             })
@@ -286,14 +299,14 @@ impl TaskEvidence {
             "command":truncate_chars(&c.command,200),"cwd":c.cwd,"last_observed":c.status,"exit_code":c.exit_code,
             "standalone_check":c.check,"later_edit":c.later_edit,"tree_before":c.tree_before,
             "diagnostic":c.diagnostic.as_deref().map(|s| truncate_chars(s,200)),
-            "logs":c.logs,"call_id":c.source.call_id
+            "logs":c.logs,"call_id":c.source.reference()
         }));
         let mut facts = serde_json::json!({"first_request":goal,"latest_request":latest_request,"recorded_writes":writes,"last_check_or_command":cmd,"pending_checks":pending,"unrecorded_results":unknown,"observed_tree":self.current_tree,"limited":self.limited});
         if let Some(c) = self.prior_check_with_exit() {
             facts["previous_check_with_exit"] = serde_json::json!({
                 "command":truncate_chars(&c.command,200),"cwd":c.cwd,"exit_code":c.exit_code,
                 "diagnostic":c.diagnostic.as_deref().map(|s| truncate_chars(s,200)),
-                "later_edit":c.later_edit,"tree_before":c.tree_before,"call_id":c.source.call_id
+                "later_edit":c.later_edit,"tree_before":c.tree_before,"call_id":c.source.reference()
             });
         }
         Some(format!(
@@ -462,6 +475,67 @@ mod tests {
             ),
         )
     }
+    #[test]
+    fn retained_child_receipts_stay_bounded_and_keep_the_latest_check() {
+        let entries: Vec<_> = (0..32)
+            .map(|i| run(&format!("check-{i}"), "failed", 1))
+            .collect();
+        let child = ChildReceipts::from_evidence(TaskEvidence::from_entries(&entries));
+        let value = serde_json::to_value(child).unwrap();
+        let compact = ChildReceipts::compact(&value);
+        assert!(crate::tool::details::storage_size(&compact) <= 8 * 1024);
+        assert_eq!(compact["limited"], true);
+        let commands = compact["commands"].as_array().unwrap();
+        assert_eq!(commands.last().unwrap()["source"]["call_id"], "check-31");
+    }
+
+    #[test]
+    fn delegated_checks_keep_their_order_scope_and_parent_dispatch() {
+        let edit = |id| {
+            call(
+                id,
+                "write_file",
+                json!({"path":"real.rs"}),
+                Some(json!({"edit":{"path":"real.rs"}})),
+            )
+        };
+        let child = TaskEvidence::from_entries(&[
+            run("red", "failed", 1),
+            edit("edit"),
+            run("green", "completed", 0),
+        ]);
+        let real = json!({"agent_id":"child-1", "status":"failed", "child_receipts": ChildReceipts::from_evidence(child)});
+        let dispatch = call(
+            "dispatch",
+            "agent",
+            json!({"task":"fix it"}),
+            Some(crate::tool::details::compact_details(&real)),
+        );
+        let fabricated = call(
+            "prose",
+            "agent",
+            json!({"child_receipts":real["child_receipts"]}),
+            Some(json!({"structured":{"changes":["invented.rs"]}})),
+        );
+        let task = TaskEvidence::from_entries(&[
+            run("parent", "completed", 0),
+            dispatch.clone(),
+            fabricated,
+        ]);
+        assert_eq!(task.edits.len(), 1);
+        assert_eq!(task.edits[0].path, "real.rs");
+        assert_eq!(task.commands.len(), 3);
+        assert!(task.commands[0].later_edit && task.commands[1].later_edit);
+        assert!(!task.commands[2].later_edit);
+        let source = &task.commands[2].source;
+        let parent = source.parent_agent_call.as_ref().unwrap();
+        assert_eq!(parent.agent_id, "child-1");
+        assert_eq!(parent.entry_id, dispatch.id);
+        assert_eq!(source.reference(), "dispatch/green");
+        let later = TaskEvidence::from_entries(&[dispatch, edit("parent-edit")]);
+        assert!(later.commands.iter().all(|cmd| cmd.later_edit));
+    }
+
     #[test]
     fn task_evidence_orders_check_attempts_and_preserves_their_scope_and_source() {
         let red = run("red", "failed", 1);

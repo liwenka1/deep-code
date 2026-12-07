@@ -65,6 +65,12 @@ pub(crate) fn compact_details(details: &Value) -> Value {
             "content_storage",
         ],
     );
+    if let Some(receipts) = details.get("child_receipts") {
+        compact.insert(
+            "child_receipts".into(),
+            crate::task_evidence::ChildReceipts::compact(receipts),
+        );
+    }
     for (name, limit) in [("command", 512), ("cwd", 256), ("name", 512)] {
         if let Some(Value::String(text)) = compact.get_mut(name)
             && text.chars().count() > limit

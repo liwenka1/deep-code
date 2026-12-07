@@ -69,7 +69,7 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
         lines.extend(
             task.edits
                 .iter()
-                .map(|e| format!("  {} · {}", e.path, e.source.call_id)),
+                .map(|e| format!("  {} · {}", e.path, e.source.reference())),
         );
         lines.extend(
             task.commands
@@ -140,7 +140,7 @@ pub(crate) fn render(task: &TaskEvidence, lang: Lang, full: bool) -> String {
                 "Outcome unknown. Inspect the workspace before retrying"
             },
             call.tool,
-            call.call_id,
+            call.reference(),
             call.target.as_deref().unwrap_or("?")
         ));
     }
@@ -199,7 +199,7 @@ fn command_line(cmd: &CommandEvidence, current: Option<&str>, zh: bool, full: bo
         line.push_str(&format!(" · exit {code}"));
     }
     if full {
-        line.push_str(&format!(" · call {}", cmd.source.call_id));
+        line.push_str(&format!(" · call {}", cmd.source.reference()));
     }
     if let Some(tree) = &cmd.tree_before {
         line.push_str(&format!(

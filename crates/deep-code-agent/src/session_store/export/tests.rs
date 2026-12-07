@@ -78,6 +78,7 @@ fn a_bundle_survives_workspace_cleanup_with_images_full_output_and_nested_growin
     );
     let full_details = json!({
         "job_id": "job", "status": "completed", "exit_code": 0,
+        "child_receipts": {"commands":[{"logs":[canonical.join(&stream)]}]},
         "command": format!("printf original-path-{}", canonical.display()),
         "stdout": {"text": "earlier output", "total_bytes": 7,
             "capture_complete": true, "spill": {"path": canonical.join(&stream), "bytes": 7, "capped": false}},
@@ -199,6 +200,10 @@ fn a_bundle_survives_workspace_cleanup_with_images_full_output_and_nested_growin
     assert_eq!(preview["details_storage"]["original_bytes"], details.len());
     let details: Value = serde_json::from_slice(&details).unwrap();
     assert_eq!(details["stdout"]["spill"]["path"], path_value(&stream));
+    assert_eq!(
+        details["child_receipts"]["commands"][0]["logs"][0],
+        path_value(&stream)
+    );
     assert_eq!(
         details["command"], full_details["command"],
         "command provenance is not rewritten"
