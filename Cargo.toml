@@ -25,4 +25,5 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Runtime turn and sub-agent boundaries recover a failed task by unwinding.
+panic = "unwind"

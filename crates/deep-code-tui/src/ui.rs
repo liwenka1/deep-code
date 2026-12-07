@@ -54,7 +54,6 @@ pub async fn run(config: LaunchConfig, interrupted: &CancellationToken) -> Resul
             // Keep background diagnostics off the eventual alternate screen. The
             // terminal still receives initialization errors before redirection.
             redirect_stderr_to_log();
-            install_panic_hook();
             Ok(app)
         });
     let mut app = tokio::select! {
@@ -71,6 +70,7 @@ pub async fn run(config: LaunchConfig, interrupted: &CancellationToken) -> Resul
         }
         result = &mut initializing => result??,
     };
+    install_panic_hook();
     let (mut terminal, mut cleanup) = match setup_terminal(interrupted) {
         Ok(terminal) => terminal,
         Err(error) => {
@@ -93,18 +93,16 @@ pub async fn run(config: LaunchConfig, interrupted: &CancellationToken) -> Resul
     Ok(())
 }
 
-/// Restore the terminal on panic and put the message where the user can see it.
-///
-/// Three things conspire to make an unhandled panic invisible *and* leave the
-/// terminal unusable: stderr is redirected to the log file above, the release
-/// profile sets `panic = "abort"` (so no unwinding, no destructor, and
-/// normal terminal cleanup never runs), and raw mode + alternate screen + mouse
-/// capture are all still active. Without this hook the user sees a frozen blank
-/// terminal with no echo and has to blind-type `reset`. Hooks still run under
-/// `panic = "abort"`, so this works in release.
+/// The main future owns the terminal. Worker panics run this hook too, even
+/// when the runtime catches them and returns a normal failure to the TUI.
 fn install_panic_hook() {
+    let terminal_thread = std::thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() != terminal_thread {
+            previous(info);
+            return;
+        }
         let _ = disable_raw_mode();
         let Ok(stdout) = Output::stdout(&CancellationToken::new()) else {
             previous(info);
@@ -487,6 +485,34 @@ pub(crate) const COMPOSER_MAX_VISIBLE_ROWS: usize = 6;
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::open_log_path_in;
+
+    #[test]
+    fn caught_worker_panic_leaves_the_terminal_to_its_owner() {
+        const CHILD: &str = "DEEP_CODE_PANIC_HOOK_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            super::install_panic_hook();
+            assert!(
+                std::thread::spawn(|| panic!("worker fixture"))
+                    .join()
+                    .is_err()
+            );
+            return;
+        }
+        // Hooks are process-global. Observe the real hook in a child harness.
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ui::tests::caught_worker_panic_leaves_the_terminal_to_its_owner",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("worker fixture"));
+        assert!(!result.stdout.contains(&0x1b));
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("deep-code panicked"));
+    }
 
     #[cfg(unix)]
     #[test]

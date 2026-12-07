@@ -418,14 +418,7 @@ fn find_header_terminator(bytes: &[u8]) -> Option<usize> {
 
 /// Pull the `Content-Length` value out of a raw header block.
 ///
-/// The value is server-controlled, so it is capped. Unbounded, it was the one
-/// reachable panic in the tree: `body_start + length` overflowed (the release
-/// profile disables overflow checks, so it wrapped instead of aborting), the
-/// wrapped sum then passed the "is the body buffered yet" test, and the slice
-/// `[body_start..body_start + length]` panicked with start > end — inside a
-/// detached `tokio::spawn`, under `panic = "abort"`, i.e. taking the whole agent
-/// down. A merely large-but-valid value was almost as bad: it buffered
-/// `pending` without bound. A frame this big is a broken server, not a big file.
+/// Check the server-controlled length before allocating or slicing a frame.
 fn declared_length(header: &[u8]) -> Option<usize> {
     /// 64 MiB — orders of magnitude above any real LSP message.
     const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;

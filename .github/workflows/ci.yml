@@ -180,7 +180,7 @@ jobs:
         # This job closes the "does the image exist and does its kernel have
         # Landlock" half only; the other half — release.yml's `cargo build
         # --locked --release`, a different compilation (`opt-level="z"` +
-        # `lto=true` + `codegen-units=1` + `panic="abort"`) — is closed by the
+        # `lto=true` + `codegen-units=1` + `panic="unwind"`) — is closed by the
         # `release-profile` job below, on this same image.
         env:
           DEEPCODE_REQUIRE_SANDBOX: "1"
@@ -188,7 +188,7 @@ jobs:
         run: cargo test --locked --workspace
 
   # `[profile.release]` (`opt-level="z"` + `lto=true` + `codegen-units=1` +
-  # `panic="abort"`) is a different compilation from every job above, and
+  # `panic="unwind"`) is a different compilation from every job above, and
   # release.yml used to compile it for the first time only after the tag was
   # pushed — an LTO or panic-strategy failure there leaves a pushed tag with no
   # release, requiring tag surgery. This job runs the exact build command

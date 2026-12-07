@@ -133,7 +133,7 @@ jobs:
       # ── Execute the artifact before it can be published ──────────────────
       #
       # Everything above this line exercises the DEV profile library. The release
-      # profile binary (opt-level=z, lto, codegen-units=1, strip, panic=abort) is
+      # profile binary (opt-level=z, lto, codegen-units=1, strip, panic=unwind) is
       # a different artifact, and until this step existed nothing in the pipeline
       # ever ran it: it went from `cp` to `upload-artifact` to the GitHub Release
       # to `npm publish` untouched.

@@ -241,8 +241,7 @@ fn version_is_optional_and_decodes_to_none_when_absent() {
 fn absurd_content_length_is_rejected_instead_of_panicking() {
     // `usize::MAX` used to overflow `body_start + length`; with
     // overflow-checks off (release) it wrapped, passed the buffered-body
-    // test, and panicked slicing start > end — inside a detached task under
-    // `panic = "abort"`, killing the process. It must now read as a
+    // test, and panicked slicing start > end — inside the LSP reader task. It must now read as a
     // malformed header: dropped, and scanning resyncs on the next frame.
     let mut decoder = FrameDecoder::default();
     decoder.feed(format!("Content-Length: {}\r\n\r\n", usize::MAX).as_bytes());
