@@ -1,3 +1,8 @@
+#![expect(
+    deprecated,
+    reason = "exercise compatibility with in-place checkpoint restoration"
+)]
+
 use super::*;
 use std::fs;
 

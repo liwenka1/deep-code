@@ -375,18 +375,13 @@ impl CheckpointStore {
         })
     }
 
-    /// Restore, returning the workspace-relative paths `clear` deliberately
-    /// KEPT because the snapshot has no way to put them back.
-    ///
-    /// Returned rather than discarded: `restore` used to answer `Ok(())` and
-    /// the UI said "workspace restored" flat out, while two surprising rules
-    /// could quietly leave things behind — a link this platform cannot recreate,
-    /// and an entry with no snapshot representation (a FIFO, socket or device
-    /// node). "Restored, except for these" is the true sentence.
-    ///
-    /// Generated paths omitted by the selected checkpoint are kept silently.
-    /// An older checkpoint can contain paths that current captures exclude.
-    /// Restore replays those entries and preserves their uncaptured neighbors.
+    /// Replace files in the current workspace and return paths the snapshot could not restore.
+    /// This compatibility API can leave a partially cleared tree if copying fails.
+    /// Use [`crate::JsonSessionStore::prepare_restore`] for a separate workspace
+    /// with the conversation at the selected round.
+    #[deprecated(
+        note = "use JsonSessionStore::prepare_restore to restore into a separate workspace"
+    )]
     pub fn restore(&self, id: &CheckpointId) -> Result<Vec<String>, ToolError> {
         validate_checkpoint_id(id)?;
         // Restore CLEARS the workspace before copying, so a storage root swapped

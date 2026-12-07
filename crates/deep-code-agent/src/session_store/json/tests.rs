@@ -554,6 +554,7 @@ fn json_store_delete_removes_file() {
 }
 
 #[test]
+#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 fn checkpoint_cleanup_uses_the_same_filename_as_session_load() {
     use crate::runtime::TurnId;
     use crate::session_store::CheckpointRecord;
@@ -654,6 +655,7 @@ fn checkpoint_cleanup_follows_the_store_when_a_workspace_moves() {
 
 #[cfg(unix)]
 #[test]
+#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 fn checkpoint_cleanup_retires_failed_snapshots_and_finishes_the_batch() {
     use crate::checkpoint::CheckpointId;
     use crate::runtime::TurnId;

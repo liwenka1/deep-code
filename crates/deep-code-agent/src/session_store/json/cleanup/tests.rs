@@ -13,6 +13,7 @@ fn saved(store: &JsonSessionStore, snapshots: &CheckpointStore) -> SessionRecord
 
 #[cfg(unix)]
 #[test]
+#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 fn replacing_only_sessions_defers_cleanup_from_the_old_handle() {
     let temp = tempfile::tempdir().unwrap();
     let old = JsonSessionStore::for_workspace(temp.path()).unwrap();

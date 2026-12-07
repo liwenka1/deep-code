@@ -1393,6 +1393,7 @@ async fn restore_guard_excludes_new_spawns_and_running_jobs() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 async fn checkpoint_restore_refuses_an_idle_turn_with_a_background_writer() {
     let workspace = tempfile::tempdir().unwrap();
     let file = workspace.path().join("file.txt");

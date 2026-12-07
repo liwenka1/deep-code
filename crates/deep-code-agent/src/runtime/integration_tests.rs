@@ -1803,6 +1803,7 @@ async fn turn_snapshots_emit_checkpoint_events() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
+#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 async fn unchanged_rounds_share_files_but_restore_their_own_transcripts_after_resume() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().canonicalize().unwrap();
@@ -1978,6 +1979,7 @@ async fn persistent_runtime_records_checkpoint_metadata() {
 /// Restore must refuse while a turn is in flight: rewinding the workspace under
 /// a live turn lets its remaining tool writes land on top of the rollback.
 #[tokio::test]
+#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 async fn restore_refuses_while_a_turn_is_in_progress() {
     let workspace = tempfile::tempdir().unwrap();
     let client = ScriptedClient::new(vec![vec![

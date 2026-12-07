@@ -288,6 +288,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[expect(deprecated, reason = "verify the legacy in-place restore contract")]
     fn full_data_clones_with_different_extended_attributes_get_a_fresh_snapshot() {
         let temp = tempfile::tempdir().unwrap();
         let store = CheckpointStore::new(temp.path()).unwrap();

@@ -64,10 +64,10 @@ impl AgentRuntime {
         self
     }
 
-    /// Restore workspace files from a checkpoint id.
-    /// Restore, returning the paths `clear` deliberately kept (see
-    /// [`CheckpointStore::restore`]) so the caller can say so instead of
-    /// reporting a flat success.
+    /// Replace the current workspace in place. This compatibility entry point
+    /// returns paths that the checkpoint could not restore. New callers should
+    /// use [`Self::prepare_restore`] to restore the files and session together.
+    #[deprecated(note = "use AgentRuntime::prepare_restore to restore into a separate workspace")]
     pub async fn restore_checkpoint(&self, id: CheckpointId) -> Result<Vec<String>, ToolError> {
         let store = self.checkpoints.as_ref().ok_or_else(|| {
             ToolError::exec_failed("checkpoint", "checkpoints are not enabled on this runtime")
@@ -97,6 +97,7 @@ impl AgentRuntime {
             // caller is cancelled. No turn or process may start mid-restore.
             let _state = state;
             let _jobs = jobs;
+            #[expect(deprecated, reason = "implement the legacy in-place API")]
             store.restore(&id)
         })
         .await
