@@ -16,6 +16,8 @@ use crate::tool::ToolError;
 
 mod cleanup;
 mod fork;
+#[cfg(unix)]
+mod links;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod reuse;
 mod usage;
@@ -170,7 +172,7 @@ pub struct CheckpointStore {
 impl CheckpointStore {
     pub fn new(workspace: impl Into<PathBuf>) -> Result<Self, ToolError> {
         let workspace = workspace.into();
-        let canonical = workspace.canonicalize().map_err(|error| {
+        let canonical = crate::canonicalize(&workspace).map_err(|error| {
             ToolError::exec_failed(
                 "checkpoint",
                 format!(
@@ -576,7 +578,8 @@ fn copy_tree(
                 {
                     let link_target = fs::read_link(entry.path())
                         .map_err(|error| checkpoint_error("read snapshot symlink", error))?;
-                    std::os::unix::fs::symlink(&link_target, &target)
+                    let link_target = links::rebase(source, source, rel, link_target);
+                    std::os::unix::fs::symlink(link_target, &target)
                         .map_err(|error| checkpoint_error("copy snapshot symlink", error))?;
                 }
             }

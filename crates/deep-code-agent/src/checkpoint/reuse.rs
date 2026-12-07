@@ -56,7 +56,7 @@ pub(super) fn match_previous(
     {
         files.previous = verified.pairs.clone();
     }
-    let bytes = matching_tree(&live, &saved, cancel, &mut files)?;
+    let bytes = matching_tree(&store.workspace, &live, &saved, cancel, &mut files)?;
     let published = store.open_storage().ok()?.open_dir_nofollow(name).ok()?;
     if !crate::pinned_dir::same_directory(&saved, &published).ok()? || cancel.is_cancelled() {
         return None;
@@ -72,6 +72,7 @@ pub(super) fn match_previous(
 }
 
 fn matching_tree(
+    workspace: &Path,
     live: &Dir,
     saved: &Dir,
     cancel: &CancellationToken,
@@ -114,9 +115,9 @@ fn matching_tree(
                 Entry::Uncapturable => continue,
                 Entry::Dir if remaining.remove(&name)?.is_dir() => pending.push(relative),
                 Entry::Symlink if remaining.remove(&name)?.is_symlink() => {
-                    if live.read_link_contents(&name).ok()?.as_os_str()
-                        != saved.read_link_contents(&name).ok()?.as_os_str()
-                    {
+                    let target = live.read_link_contents(&name).ok()?;
+                    let captured = links::rebase(workspace, workspace, &relative, target);
+                    if captured.as_os_str() != saved.read_link_contents(&name).ok()?.as_os_str() {
                         return None;
                     }
                 }

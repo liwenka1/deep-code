@@ -204,6 +204,11 @@ fn restore_rebases_internal_absolute_links_and_keeps_other_link_targets() {
     symlink("real.txt", root.join("relative")).unwrap();
     symlink(outside.path(), root.join("external")).unwrap();
     let (id, _) = store.snapshot_created("before_turn").unwrap();
+    // Older snapshots kept the original spelling of an absolute link verbatim.
+    let alias = outside.path().join("project-alias");
+    symlink(root, &alias).unwrap();
+    let snapshot = store.storage_root.join(id.storage_name());
+    symlink(alias.join("real.txt"), snapshot.join("older-link")).unwrap();
     fs::write(root.join("real.txt"), "v2").unwrap();
 
     let copy = store.copy_to_tempdir(&id).unwrap();
@@ -220,8 +225,62 @@ fn restore_rebases_internal_absolute_links_and_keeps_other_link_targets() {
         fs::read_link(dest.join("external")).unwrap(),
         outside.path()
     );
+    assert_eq!(fs::read(dest.join("older-link")).unwrap(), b"v1");
     assert_eq!(fs::read(dest.join("absolute")).unwrap(), b"v1");
     assert_eq!(fs::read(root.join("absolute")).unwrap(), b"v2");
+}
+
+#[cfg(unix)]
+#[test]
+fn restored_links_stay_in_the_copy_when_the_project_was_reached_through_an_alias() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::canonicalize(temp.path()).unwrap();
+    let project = parent.join("project");
+    fs::create_dir_all(project.join("sub")).unwrap();
+    let alias = parent.join("short");
+    symlink(&project, &alias).unwrap();
+    fs::write(project.join("data"), "captured").unwrap();
+    symlink("data", project.join("chain")).unwrap();
+    symlink(alias.join("chain"), project.join("absolute")).unwrap();
+    symlink(alias.join("missing"), project.join("dangling")).unwrap();
+    symlink("../../short/data", project.join("sub/back")).unwrap();
+    symlink("../data", project.join("sub/relative")).unwrap();
+
+    let store = CheckpointStore::new(&project).unwrap();
+    let (point, _) = store.snapshot_created("after_turn").unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(
+        reuse::match_previous(&store, &point, &CancellationToken::new()),
+        Some(8)
+    );
+    fs::remove_file(&alias).unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(
+        reuse::match_previous(&store, &point, &CancellationToken::new()),
+        None
+    );
+    fs::write(project.join("data"), "edited").unwrap();
+    fs::write(project.join("missing"), "new").unwrap();
+
+    let copy = store.copy_to_tempdir(&point).unwrap();
+    let fork = crate::canonicalize(copy.path()).unwrap();
+    assert_eq!(
+        fs::read_link(fork.join("absolute")).unwrap(),
+        fork.join("chain")
+    );
+    assert_eq!(fs::read(fork.join("absolute")).unwrap(), b"captured");
+    assert_eq!(fs::read(fork.join("sub/back")).unwrap(), b"captured");
+    assert!(fs::read_link(fork.join("sub/back")).unwrap().is_relative());
+    assert_eq!(
+        fs::read_link(fork.join("sub/relative")).unwrap(),
+        Path::new("../data")
+    );
+    assert_eq!(
+        fs::read_link(fork.join("dangling")).unwrap(),
+        fork.join("missing")
+    );
+    assert!(!fork.join("dangling").exists());
 }
 
 #[test]

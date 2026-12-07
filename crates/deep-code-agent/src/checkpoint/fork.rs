@@ -122,10 +122,7 @@ impl WorkspaceCopy<'_> {
                     if kind.is_symlink() {
                         let link = source.read_link_contents(&name)?;
                         let (original, restored) = self.symlink_roots;
-                        let link = link
-                            .strip_prefix(original)
-                            .map(|suffix| restored.join(suffix))
-                            .unwrap_or(link);
+                        let link = links::rebase(original, restored, &relative, link);
                         target.symlink_contents(link, &name)?;
                         continue;
                     }
