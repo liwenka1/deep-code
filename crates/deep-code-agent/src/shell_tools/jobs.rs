@@ -84,7 +84,7 @@ pub struct JobStore {
     /// same map lock: a child that finishes spawning after the kill sweep is
     /// killed on the way in instead of outliving the store.
     closed: Arc<AtomicBool>,
-    /// Serializes process creation with destructive workspace restoration.
+    /// Serializes process creation with workspace snapshot capture.
     workspace_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -109,7 +109,7 @@ impl JobStore {
         Ok(guard)
     }
 
-    /// Hold this guard through the entire restore. A spawn that has not yet
+    /// Hold this guard throughout checkpoint capture. A spawn that has not yet
     /// registered its child must finish registration before the idle check.
     pub(crate) async fn idle_workspace(
         &self,
@@ -126,7 +126,7 @@ impl JobStore {
             if job.status == JobStatus::Running || child_alive {
                 return Err(ToolError::exec_failed(
                     "checkpoint",
-                    "a job is still running — cancel it before restoring the workspace",
+                    "a job is still running — cannot capture a workspace checkpoint",
                 ));
             }
         }
@@ -1183,7 +1183,7 @@ pub(super) fn refresh_job(job: &mut JobState) {
     if let Ok(Some(status)) = child.try_wait() {
         // A background command owns its group only while its leader runs.
         // Otherwise `sh -c 'writer & exit'` would leave a writer behind after
-        // this job reports completion and the workspace restore gate opens.
+        // this job reports completion and the workspace can be snapshotted.
         kill_process_group(pid);
         job.job_guard = None;
         job.close_input();

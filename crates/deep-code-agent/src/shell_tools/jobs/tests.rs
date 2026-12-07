@@ -1040,7 +1040,7 @@ async fn insert_after_shutdown_kills_the_late_child() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn completed_background_leader_cannot_leave_a_writer_after_restore_opens() {
+async fn completed_background_leader_cannot_leave_a_writer_during_checkpoint_capture() {
     let workspace = tempfile::tempdir().unwrap();
     let child = tokio::process::Command::new("sh")
         .args(["-c", "(touch ready; while [ ! -f release ]; do sleep 0.01; done; echo late > late) & while [ ! -f ready ]; do sleep 0.01; done"])
@@ -1064,7 +1064,7 @@ async fn completed_background_leader_cannot_leave_a_writer_after_restore_opens()
             ..plain_job(SharedBuffer::default())
         },
     );
-    let restore = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let capture = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Ok(guard) = jobs.idle_workspace().await {
                 break guard;
@@ -1079,13 +1079,13 @@ async fn completed_background_leader_cannot_leave_a_writer_after_restore_opens()
         jobs.get(&id, "job").unwrap().lock().unwrap().status,
         JobStatus::Completed
     );
-    std::fs::write(workspace.path().join("release"), "restore started").unwrap();
+    std::fs::write(workspace.path().join("release"), "capture started").unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(
         !workspace.path().join("late").exists(),
-        "a completed job's descendant wrote during restore"
+        "a completed job's descendant wrote during checkpoint capture"
     );
-    drop(restore);
+    drop(capture);
 }
 
 #[test]
@@ -1362,15 +1362,15 @@ fn credential_denial_is_noted_with_or_without_a_sandbox() {
 }
 
 #[tokio::test]
-async fn restore_guard_excludes_new_spawns_and_running_jobs() {
+async fn checkpoint_capture_excludes_new_spawns_and_running_jobs() {
     let jobs = JobStore::default();
-    let restore = jobs.idle_workspace().await.unwrap();
+    let capture = jobs.idle_workspace().await.unwrap();
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(20), jobs.begin_spawn())
             .await
             .is_err()
     );
-    drop(restore);
+    drop(capture);
     let spawning = jobs.begin_spawn().await.unwrap();
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(20), jobs.idle_workspace())
@@ -1393,14 +1393,11 @@ async fn restore_guard_excludes_new_spawns_and_running_jobs() {
 
 #[cfg(unix)]
 #[tokio::test]
-#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
-async fn checkpoint_restore_refuses_an_idle_turn_with_a_background_writer() {
+async fn completed_turn_skips_its_checkpoint_while_a_background_job_is_running() {
     let workspace = tempfile::tempdir().unwrap();
     let file = workspace.path().join("file.txt");
-    std::fs::write(&file, "before").unwrap();
-    let store = crate::checkpoint::CheckpointStore::new(workspace.path()).unwrap();
-    let (id, _) = store.snapshot_created("before").unwrap();
     std::fs::write(&file, "current").unwrap();
+    let store = crate::checkpoint::CheckpointStore::new(workspace.path()).unwrap();
     let jobs = JobStore::default();
     let child = tokio::process::Command::new("sleep")
         .arg("30")
@@ -1428,20 +1425,27 @@ async fn checkpoint_restore_refuses_an_idle_turn_with_a_background_writer() {
     )
     .with_job_store(jobs.clone())
     .with_checkpoints(workspace.path(), &mut Vec::new());
-    assert!(
-        runtime
-            .restore_checkpoint(id.clone())
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("job is still running")
-    );
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "current");
+    let mut turn = runtime.submit_user("first turn").await;
+    let mut warned = false;
+    while let Some(event) = turn.recv().await {
+        if let crate::RuntimeEvent::Warning { message } = event {
+            warned |= message.contains("a job is still running");
+        }
+    }
+    assert!(warned);
+    assert!(store.list().unwrap().is_empty());
     cancel_job(&jobs.get(&job_id, "job").unwrap(), "job")
         .await
         .unwrap();
-    runtime.restore_checkpoint(id).await.unwrap();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    let mut turn = runtime.submit_user("second turn").await;
+    while turn.recv().await.is_some() {}
+    let points = store.list().unwrap();
+    assert_eq!(points.len(), 1);
+    let copy = store.copy_to_tempdir(&points[0]).unwrap();
+    assert_eq!(
+        std::fs::read(copy.path().join("file.txt")).unwrap(),
+        b"current"
+    );
 }
 
 #[cfg(unix)]

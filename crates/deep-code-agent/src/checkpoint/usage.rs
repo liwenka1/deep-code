@@ -16,7 +16,7 @@ impl CheckpointStore {
         cancel: &CancellationToken,
     ) -> Result<u64, ToolError> {
         validate_checkpoint_id(id)?;
-        let point = fork::OpenCheckpoint::open(self.open_storage()?, id, Some(cancel))?;
+        let point = fork::OpenCheckpoint::open(self.open_storage()?, id, cancel)?;
         let bytes = logical_bytes(&point.source, cancel)
             .map_err(|error| checkpoint_error("measure checkpoint", error))?;
         point.verify_publication(id)?;

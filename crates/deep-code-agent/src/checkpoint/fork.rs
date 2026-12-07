@@ -17,7 +17,7 @@ impl OpenCheckpoint {
     pub(super) fn open(
         storage: Dir,
         id: &CheckpointId,
-        cancel: Option<&CancellationToken>,
+        cancel: &CancellationToken,
     ) -> Result<Self, ToolError> {
         let lock = StoreLock::shared_checkpoint(&storage, cancel)
             .map_err(|error| ToolError::exec_failed("checkpoint", error.to_string()))?;
@@ -33,7 +33,7 @@ impl OpenCheckpoint {
 
     // With legacy, lockless storage, retirement can only remove contents
     // after renaming the published ID. Validate after copying into private
-    // storage and before exposing the copy or clearing a live workspace.
+    // storage before making the restored workspace available.
     pub(super) fn verify_publication(&self, id: &CheckpointId) -> Result<(), ToolError> {
         if self.lock.is_none() {
             let present = self
@@ -54,42 +54,6 @@ impl OpenCheckpoint {
         }
         Ok(())
     }
-
-    pub(super) fn stable_source(
-        &self,
-        id: &CheckpointId,
-        workspace: &Path,
-    ) -> Result<Option<(Dir, tempfile::TempDir)>, ToolError> {
-        if self.lock.is_some() {
-            return Ok(None);
-        }
-        // Prefer system temp. A workspace containing system temp must keep
-        // the private copy under its excluded state directory during clear.
-        let temp_root = std::env::temp_dir()
-            .canonicalize()
-            .map_err(|e| checkpoint_error("locate restore staging", e))?;
-        let parent = if temp_root.starts_with(workspace) {
-            workspace.join(".deep-code")
-        } else {
-            temp_root
-        };
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let temp = builder
-            .tempdir_in(parent)
-            .map_err(|e| checkpoint_error("stage legacy checkpoint", e))?;
-        let copy = crate::pinned_dir::open_canonical(temp.path())
-            .map_err(|e| checkpoint_error("open restore staging", e))?;
-        copy_in_place(&self.source, &copy)
-            .map_err(|e| checkpoint_error("stage legacy checkpoint", e))?;
-        self.verify_publication(id)?;
-        Ok(Some((copy, temp)))
-    }
 }
 
 impl CheckpointStore {
@@ -100,12 +64,13 @@ impl CheckpointStore {
         cancel: &CancellationToken,
     ) -> Result<(), ToolError> {
         validate_checkpoint_id(id)?;
-        let checkpoint = OpenCheckpoint::open(self.open_storage()?, id, Some(cancel))?;
+        let checkpoint = OpenCheckpoint::open(self.open_storage()?, id, cancel)?;
         let target = crate::pinned_dir::open_canonical(destination)
             .map_err(|error| checkpoint_error("open restored workspace", error))?;
         let copy = WorkspaceCopy {
             cancel,
-            fork: Some((&self.workspace, destination)),
+            #[cfg(unix)]
+            symlink_roots: (&self.workspace, destination),
         };
         copy.directory(&checkpoint.source, &target)
             .map_err(|error| checkpoint_error("copy selected checkpoint", error))?;
@@ -113,17 +78,10 @@ impl CheckpointStore {
     }
 }
 
-pub(super) fn copy_in_place(source: &Dir, target: &Dir) -> io::Result<()> {
-    WorkspaceCopy {
-        cancel: &CancellationToken::new(),
-        fork: None,
-    }
-    .directory(source, target)
-}
-
 struct WorkspaceCopy<'a> {
     cancel: &'a CancellationToken,
-    fork: Option<(&'a Path, &'a Path)>,
+    #[cfg(unix)]
+    symlink_roots: (&'a Path, &'a Path),
 }
 
 impl WorkspaceCopy<'_> {
@@ -150,33 +108,12 @@ impl WorkspaceCopy<'_> {
                 let kind = entry.file_type()?;
                 if restore_reserved(&source, &name)?
                     || restore_reserved(&target, &name)?
-                    || (self.fork.is_some() && should_skip(&relative, kind.is_dir()))
+                    || should_skip(&relative, kind.is_dir())
                 {
                     continue;
                 }
-                if self.fork.is_none()
-                    && let Ok(meta) = target.symlink_metadata(&name)
-                {
-                    if kind.is_dir() && meta.is_dir() {
-                        // Clear intentionally left this ancestor in place. Opening
-                        // it for replay requires no write access to its parent.
-                        pending.push(relative);
-                        continue;
-                    }
-                    if !meta.is_dir() && !meta.is_file() {
-                        return Err(io::Error::other(format!(
-                            "{} is not a plain file or directory; refusing to write through it",
-                            relative.display()
-                        )));
-                    }
-                }
                 if kind.is_dir() {
-                    match target.create_dir(&name) {
-                        Err(error)
-                            if self.fork.is_none()
-                                && error.kind() == io::ErrorKind::AlreadyExists => {}
-                        result => result?,
-                    }
+                    target.create_dir(&name)?;
                     pending.push(relative);
                 } else if kind.is_file() {
                     self.file(&source, &target, Path::new(&name), &mut buffer)?;
@@ -184,16 +121,12 @@ impl WorkspaceCopy<'_> {
                     #[cfg(unix)]
                     if kind.is_symlink() {
                         let link = source.read_link_contents(&name)?;
-                        let link = match self.fork {
-                            Some((old, new)) => link
-                                .strip_prefix(old)
-                                .map_or_else(|_| link.clone(), |path| new.join(path)),
-                            None => link,
-                        };
+                        let (original, restored) = self.symlink_roots;
+                        let link = link
+                            .strip_prefix(original)
+                            .map(|suffix| restored.join(suffix))
+                            .unwrap_or(link);
                         target.symlink_contents(link, &name)?;
-                        continue;
-                    }
-                    if self.fork.is_none() {
                         continue;
                     }
                     return Err(io::Error::other(format!(
@@ -246,10 +179,6 @@ impl WorkspaceCopy<'_> {
                 create.mode(metadata.permissions().mode() & 0o600);
             }
             let mut output = retry_sharing_violation(|| target.open_with(name, &create))?;
-            #[cfg(target_os = "linux")]
-            if self.fork.is_none() && cow::clone_content(&input, &output) {
-                return output.set_permissions(metadata.permissions());
-            }
             loop {
                 self.check_cancelled()?;
                 let length = input.read(buffer)?;
@@ -355,7 +284,7 @@ mod tests {
         cancel.cancel();
         let copy = WorkspaceCopy {
             cancel: &cancel,
-            fork: Some((src.path(), dst.path())),
+            symlink_roots: (src.path(), dst.path()),
         };
         let source =
             crate::pinned_dir::open_canonical(&src.path().canonicalize().unwrap()).unwrap();

@@ -554,7 +554,6 @@ fn json_store_delete_removes_file() {
 }
 
 #[test]
-#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 fn checkpoint_cleanup_uses_the_same_filename_as_session_load() {
     use crate::runtime::TurnId;
     use crate::session_store::CheckpointRecord;
@@ -594,8 +593,9 @@ fn checkpoint_cleanup_uses_the_same_filename_as_session_load() {
         assert_eq!(snapshots.list().unwrap(), vec![checkpoint.clone()]);
         assert_eq!(store.load(&fork).unwrap().checkpoints, original.checkpoints);
         fs::write(&source, "edited").unwrap();
-        snapshots.restore(&checkpoint).unwrap();
-        assert_eq!(fs::read_to_string(&source).unwrap(), "saved");
+        let copy = snapshots.copy_to_tempdir(&checkpoint).unwrap();
+        assert_eq!(fs::read(copy.path().join("source.txt")).unwrap(), b"saved");
+        assert_eq!(fs::read(&source).unwrap(), b"edited");
     } else {
         assert!(snapshots.list().unwrap().is_empty());
         assert!(store.load(&fork).unwrap().checkpoints.is_empty());
@@ -655,7 +655,6 @@ fn checkpoint_cleanup_follows_the_store_when_a_workspace_moves() {
 
 #[cfg(unix)]
 #[test]
-#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 fn checkpoint_cleanup_retires_failed_snapshots_and_finishes_the_batch() {
     use crate::checkpoint::CheckpointId;
     use crate::runtime::TurnId;
@@ -710,8 +709,8 @@ fn checkpoint_cleanup_retires_failed_snapshots_and_finishes_the_batch() {
     );
     assert!(snapshots.list().unwrap().is_empty());
     let retired = CheckpointId(leftover.file_name().unwrap().to_str().unwrap().to_owned());
-    assert!(snapshots.restore(&blocked).is_err());
-    assert!(snapshots.restore(&retired).is_err());
+    assert!(snapshots.copy_to_tempdir(&blocked).is_err());
+    assert!(snapshots.copy_to_tempdir(&retired).is_err());
     assert_eq!(fs::read_to_string(live).unwrap(), "live");
     assert!(
         store

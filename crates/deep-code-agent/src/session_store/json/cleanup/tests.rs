@@ -13,11 +13,11 @@ fn saved(store: &JsonSessionStore, snapshots: &CheckpointStore) -> SessionRecord
 
 #[cfg(unix)]
 #[test]
-#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 fn replacing_only_sessions_defers_cleanup_from_the_old_handle() {
     let temp = tempfile::tempdir().unwrap();
     let old = JsonSessionStore::for_workspace(temp.path()).unwrap();
     let snapshots = CheckpointStore::new(temp.path()).unwrap();
+    fs::write(temp.path().join("file"), "saved").unwrap();
     let record = saved(&old, &snapshots);
     let id = &record.checkpoints[0].id;
     fs::rename(&old.root, old.root.with_file_name("old-sessions")).unwrap();
@@ -34,7 +34,8 @@ fn replacing_only_sessions_defers_cleanup_from_the_old_handle() {
     );
     assert_eq!(&new.load(&survivor.id).unwrap().checkpoints[0].id, id);
     assert!(snapshots.list().unwrap().contains(id));
-    snapshots.restore(id).unwrap();
+    let copy = snapshots.copy_to_tempdir(id).unwrap();
+    assert_eq!(fs::read(copy.path().join("file")).unwrap(), b"saved");
     new.delete(&survivor.id).unwrap();
     assert!(snapshots.list().unwrap().is_empty());
 }
@@ -747,7 +748,9 @@ fn busy_snapshot_defers_only_ids_and_erases_inline_and_chunked_transcripts() {
             fs::write(&path, manifest).unwrap();
         }
         let cp = store.state.open_dir_nofollow("checkpoints").unwrap();
-        let held = StoreLock::shared_checkpoint(&cp, None).unwrap().unwrap();
+        let held = StoreLock::shared_checkpoint(&cp, &tokio_util::sync::CancellationToken::new())
+            .unwrap()
+            .unwrap();
         store.delete(&record.id).unwrap();
         assert!(!path.exists());
         assert!(!journal::contains_session(&store.work_dir().unwrap(), &record.id).unwrap());

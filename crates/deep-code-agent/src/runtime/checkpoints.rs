@@ -10,11 +10,11 @@ use crate::runtime::event::{RuntimeEvent, TurnId, emit};
 use crate::session_store::{
     CheckpointRecord, JsonSessionStore, PreparedRestore, SessionId, SessionStoreError,
 };
-use crate::tool::ToolError;
 
 impl AgentRuntime {
     /// Prepare a new workspace from a checkpoint, carrying this runtime's
     /// active restrictions into the copy. Run on a worker because it copies files.
+    /// Call [`PreparedRestore::commit`] to keep the new workspace and session.
     pub fn prepare_restore(
         &self,
         session: &SessionId,
@@ -65,46 +65,6 @@ impl AgentRuntime {
             Err(error) => warnings.push(format!("checkpoints disabled: {error}")),
         }
         self
-    }
-
-    /// Replace the current workspace in place. This compatibility entry point
-    /// returns paths that the checkpoint could not restore. New callers should
-    /// use [`Self::prepare_restore`] to restore the files and session together.
-    #[deprecated(note = "use AgentRuntime::prepare_restore to restore into a separate workspace")]
-    pub async fn restore_checkpoint(&self, id: CheckpointId) -> Result<Vec<String>, ToolError> {
-        let store = self.checkpoints.as_ref().ok_or_else(|| {
-            ToolError::exec_failed("checkpoint", "checkpoints are not enabled on this runtime")
-        })?;
-        // Refuse while a turn is live or parked on an approval. Restore clears
-        // and re-copies the whole workspace; a turn running concurrently keeps
-        // writing files (its tool calls run on other tasks) on top of — or into
-        // a directory being cleared by — the restore, so the workspace ends up a
-        // mix of the rewound tree and the live turn's later writes, with the
-        // model unaware and a "restored" report either way. Cancel the turn
-        // first (Esc), then restore.
-        let state = self.state.clone().lock_owned().await;
-        if state.current_turn_id.is_some() || state.pending.is_some() {
-            return Err(ToolError::exec_failed(
-                "checkpoint",
-                "a turn is in progress — cancel it (Esc) before restoring, so the rollback \
-                     is not overwritten by the turn's remaining file writes",
-            ));
-        }
-        let jobs = match &self.jobs {
-            Some(jobs) => Some(jobs.idle_workspace().await?),
-            None => None,
-        };
-        let store = Arc::clone(store);
-        tokio::task::spawn_blocking(move || {
-            // Keep both guards in the blocking task even if its awaiting
-            // caller is cancelled. No turn or process may start mid-restore.
-            let _state = state;
-            let _jobs = jobs;
-            #[expect(deprecated, reason = "implement the legacy in-place API")]
-            store.restore(&id)
-        })
-        .await
-        .map_err(|error| ToolError::exec_failed("checkpoint", error.to_string()))?
     }
 
     pub(super) async fn snapshot_completed_turn(

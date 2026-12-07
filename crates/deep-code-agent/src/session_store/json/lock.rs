@@ -94,10 +94,10 @@ impl StoreLock {
     /// Legacy collections may have no lock file and may now be read-only.
     pub(crate) fn shared_checkpoint(
         directory: &Dir,
-        cancel: Option<&tokio_util::sync::CancellationToken>,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<Self>, SessionStoreError> {
         match Self::open(directory, LOCK_FILE, false, true) {
-            Ok(file) => Self::lock(file, false, cancel).map(Some),
+            Ok(file) => Self::lock(file, false, Some(cancel)).map(Some),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -105,9 +105,9 @@ impl StoreLock {
                 ) || crate::pinned_dir::allocation_failed(&error) =>
             {
                 // Only a genuinely absent lock on non-writable storage permits
-                // lockless staging. An unreadable existing lock still protects writers.
+                // a lockless read. An unreadable existing lock still protects writers.
                 match Self::open(directory, LOCK_FILE, false, false) {
-                    Ok(file) => Self::lock(file, false, cancel).map(Some),
+                    Ok(file) => Self::lock(file, false, Some(cancel)).map(Some),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                     Err(error) => Err(store_io(error)),
                 }

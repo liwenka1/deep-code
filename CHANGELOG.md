@@ -20,7 +20,8 @@ Entries marked **Security:** change security-relevant behavior.
   DeepSeek validates images in new submissions. Historical images can be omitted during replay with the reason recorded.
 - File edits publish after the full replacement has been written. A failed write preserves the previous contents.
 - A session accepts one active writer. Concurrent resumes and attempts to resume an outdated record return an error.
-- Snapshots include regular files named `build`, `dist`, or `target`. The Rust in-place restore APIs are deprecated in favor of restoring to a sibling workspace.
+- **Breaking:** Removed the Rust methods `AgentRuntime::restore_checkpoint` and `CheckpointStore::restore`. Use `AgentRuntime::prepare_restore` (or `JsonSessionStore::prepare_restore` when loading from disk) and call `PreparedRestore::commit` to keep the new workspace and session. Unix restore directories are created with owner-only access.
+- Snapshots include regular files named `build`, `dist`, or `target`.
 - In headless mode, stdin, initialization, turn execution, and output share one timeout. Startup errors produce a JSON report or a final `print.result` event.
 - Parent handoffs include recorded file edits and command results from delegated agents, with references to the child call and parent dispatch.
 - Release builds recover panics caught at the turn and sub-agent boundaries.

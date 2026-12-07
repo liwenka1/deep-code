@@ -171,8 +171,7 @@ mod tests {
     /// that lost the privilege goes red on this test's own account.
     ///
     /// It is also the only coverage `remove_symlink_dir_for_test` has, and
-    /// that helper encodes the Windows rule (`remove_dir`, not `remove_file`)
-    /// that `checkpoint::clear_workspace_contents` had to learn the hard way.
+    /// that helper uses the Windows directory-symlink removal API.
     #[test]
     fn a_symlink_attempt_always_happens() {
         let dir = tempfile::tempdir().unwrap();

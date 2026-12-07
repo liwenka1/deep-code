@@ -29,7 +29,7 @@ pub(super) fn match_previous(
         return None;
     }
     let storage = store.open_storage().ok()?;
-    let _lock = StoreLock::shared_checkpoint(&storage, Some(cancel)).ok()??;
+    let _lock = StoreLock::shared_checkpoint(&storage, cancel).ok()??;
     let saved = storage.open_dir_nofollow(name).ok()?;
     // Other sessions may enforce a workspace-wide count cap. Only the newest
     // tree has the retention priority a newly published round would receive.
@@ -288,7 +288,6 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    #[expect(deprecated, reason = "verify the legacy in-place restore contract")]
     fn full_data_clones_with_different_extended_attributes_get_a_fresh_snapshot() {
         let temp = tempfile::tempdir().unwrap();
         let store = CheckpointStore::new(temp.path()).unwrap();
@@ -321,9 +320,14 @@ mod tests {
             panic!()
         };
         assert_ne!(id.storage_id(), point);
-        store.restore(&point).unwrap();
+        let restored = store.copy_to_tempdir(&point).unwrap();
         let mut value = [0; 2];
-        assert_eq!(rustix::fs::getxattr(path, tag, &mut value[..]).unwrap(), 2);
+        assert_eq!(
+            rustix::fs::getxattr(restored.path().join("file"), tag, &mut value[..]).unwrap(),
+            2
+        );
         assert_eq!(&value, b"aa");
+        assert_eq!(rustix::fs::getxattr(path, tag, &mut value[..]).unwrap(), 2);
+        assert_eq!(&value, b"bb");
     }
 }

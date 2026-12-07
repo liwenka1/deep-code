@@ -1803,7 +1803,6 @@ async fn turn_snapshots_emit_checkpoint_events() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
-#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
 async fn unchanged_rounds_share_files_but_restore_their_own_transcripts_after_resume() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().canonicalize().unwrap();
@@ -1884,11 +1883,7 @@ async fn unchanged_rounds_share_files_but_restore_their_own_transcripts_after_re
             .0;
         assert_eq!(&numbered, point);
     }
-    crate::CheckpointStore::new(&workspace)
-        .unwrap()
-        .restore(&shared)
-        .unwrap();
-    assert_eq!(std::fs::read(file).unwrap(), b"old");
+    assert_eq!(std::fs::read(file).unwrap(), b"new");
 }
 
 #[tokio::test]
@@ -1973,57 +1968,6 @@ async fn persistent_runtime_records_checkpoint_metadata() {
     assert_eq!(
         std::fs::read_to_string(snapshot.join("example.txt")).unwrap(),
         "at the end of the first turn"
-    );
-}
-
-/// Restore must refuse while a turn is in flight: rewinding the workspace under
-/// a live turn lets its remaining tool writes land on top of the rollback.
-#[tokio::test]
-#[expect(deprecated, reason = "verify the legacy in-place restore contract")]
-async fn restore_refuses_while_a_turn_is_in_progress() {
-    let workspace = tempfile::tempdir().unwrap();
-    let client = ScriptedClient::new(vec![vec![
-        AgentEvent::TextDelta {
-            text: "done".to_string(),
-        },
-        AgentEvent::finish("stop"),
-    ]]);
-    let runtime = AgentRuntime::with_new_session(
-        client,
-        ToolRegistry::default(),
-        "system",
-        workspace.path(),
-        &crate::config::AgentConfig::builtin(),
-    )
-    .unwrap()
-    .with_checkpoints(workspace.path(), &mut Vec::new());
-
-    let (id, _) = runtime
-        .checkpoints
-        .as_ref()
-        .unwrap()
-        .snapshot_created("before_turn")
-        .unwrap();
-
-    // Restore is fine before any turn starts.
-    assert!(
-        runtime.restore_checkpoint(id.clone()).await.is_ok(),
-        "restore must work when no turn is live"
-    );
-
-    // A turn is now live (bookkeeping started, loop not driven).
-    runtime.begin_turn("do a thing").await.unwrap();
-    let refused = runtime.restore_checkpoint(id).await;
-    assert!(
-        refused.is_err(),
-        "restore must refuse while a turn is in progress"
-    );
-    assert!(
-        refused
-            .unwrap_err()
-            .to_string()
-            .contains("turn is in progress"),
-        "the refusal must name the reason"
     );
 }
 
