@@ -525,7 +525,7 @@ impl AgentRuntime {
         }
         self.persist().await;
         if let Some(persistence) = self.persistence.as_ref() {
-            persistence.actor.shutdown().await;
+            persistence.shutdown().await;
         }
         if let Some(lsp) = self.lsp.as_ref() {
             lsp.shutdown_all().await;
@@ -541,7 +541,7 @@ impl AgentRuntime {
             jobs.shutdown();
         }
         if let Some(persistence) = self.persistence.as_ref() {
-            persistence.actor.shutdown().await;
+            persistence.shutdown().await;
         }
         if let Some(lsp) = self.lsp.as_ref() {
             lsp.shutdown_all().await;

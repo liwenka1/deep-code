@@ -190,6 +190,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retiring_a_runtime_releases_its_writer_while_read_handles_remain() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut first = JsonSessionStore::for_workspace(workspace.path()).unwrap();
+        let mut next = first.clone();
+        let id = SessionId::parse("session").unwrap();
+        first.claim_writer(&id, None).unwrap();
+        let read_handle = first.clone();
+        assert!(next.claim_writer(&id, None).is_err());
+        first.release_writer();
+        next.claim_writer(&id, None).unwrap();
+        assert!(read_handle.live_writer().is_err());
+    }
+
+    #[test]
     fn concurrent_first_reader_and_writer_both_acquire_the_lock() {
         for _ in 0..128 {
             let workspace = tempfile::tempdir().unwrap();

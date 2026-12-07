@@ -65,6 +65,10 @@ impl SessionWindow {
     }
 }
 
+/// Store clones of one runtime share its release point. A prepared replacement
+/// holds its own reference to the same OS lock until it too is retired.
+type WriterSlot = std::sync::Mutex<Option<Arc<StoreLock>>>;
+
 /// JSON backend with bounded manifests and immutable chunks for large records.
 #[derive(Debug, Clone)]
 pub struct JsonSessionStore {
@@ -74,7 +78,7 @@ pub struct JsonSessionStore {
     /// session store even if the workspace path is replaced.
     state: Arc<Dir>,
     directory: Arc<Dir>,
-    pub(crate) writer: Option<Arc<StoreLock>>,
+    writer: Option<Arc<WriterSlot>>,
     /// A bounded sample of records `list()` refused to return, one per line.
     /// Collected instead of printed: library stderr cannot be shown by the
     /// caller that asked for the list, and in the TUI it was swallowed by the
@@ -131,8 +135,26 @@ impl JsonSessionStore {
                 std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("session {} is already open for writing; close its active runtime before resuming", id.as_str()))
             })?)
         };
-        self.writer = Some(lock);
+        self.writer = Some(Arc::new(std::sync::Mutex::new(Some(lock))));
         Ok(())
+    }
+
+    pub(crate) fn live_writer(&self) -> std::io::Result<Option<Arc<StoreLock>>> {
+        self.writer
+            .as_ref()
+            .map(|slot| {
+                slot.lock()
+                    .expect("session writer poisoned")
+                    .clone()
+                    .ok_or_else(|| std::io::Error::other("session writer has shut down"))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn release_writer(&self) {
+        if let Some(slot) = &self.writer {
+            slot.lock().expect("session writer poisoned").take();
+        }
     }
 
     /// The index is atomically replaced. Re-read after claiming the writer to

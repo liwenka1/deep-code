@@ -18,6 +18,15 @@ use crate::session_store::{JsonSessionStore, SessionId, SessionRecord};
 use crate::session_store::{SessionStore, SessionStoreError};
 use crate::tool::ToolRegistry;
 
+impl Persistence {
+    pub(super) async fn shutdown(&self) {
+        self.actor.shutdown().await;
+        if let Some(store) = &self.store {
+            store.release_writer();
+        }
+    }
+}
+
 fn build_persistence(store: JsonSessionStore, record: SessionRecord) -> Arc<Persistence> {
     let record = Arc::new(Mutex::new(record));
     let actor = PersistenceActorHandle::spawn(Arc::new(store.clone()), Arc::clone(&record));
@@ -213,7 +222,10 @@ impl AgentRuntime {
             writer: self
                 .persistence
                 .as_ref()
-                .and_then(|p| p.store.as_ref()?.writer.clone()),
+                .and_then(|p| p.store.as_ref())
+                .map(JsonSessionStore::live_writer)
+                .transpose()?
+                .flatten(),
             state: LiveSessionState {
                 session_approved: state.session_approved.clone(),
                 session_trusted_shell_prefixes: state.session_trusted_shell_prefixes.clone(),
