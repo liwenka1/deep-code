@@ -53,6 +53,9 @@ impl AgentRuntime {
         workspace: impl Into<PathBuf>,
         warnings: &mut Vec<String>,
     ) -> Self {
+        if !self.config.checkpoints_enabled || !crate::runtime_launch::tools_enabled() {
+            return self;
+        }
         match CheckpointStore::new(workspace) {
             Ok(store) => {
                 self.checkpoints = Some(Arc::new(

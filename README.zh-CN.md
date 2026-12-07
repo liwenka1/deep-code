@@ -111,6 +111,8 @@ deepcode session list|resume|delete|export
 
 常用 slash 命令:`/help` `/model` `/apikey` `/lang` `/resume` `/clear` `/sessions` `/checkpoints` `/restore` `/agents` `/copy` `/add-dir` `/image` `/init`（`/model` 打开模型/思考强度选择器,`/model <名称>` 直接切换；`/help` 查看全部与快捷键）。
 
+在全局配置的 `[checkpoints]` 下设置 `enabled = false` 可以关闭自动快照。纯聊天模式（`DEEP_CODE_DISABLE_TOOLS=1`）会自动跳过快照，已有恢复点仍可从 `/restore` 打开。
+
 默认保留已完成轮次的工作区快照，方便恢复到较早的轮次。需要限制磁盘用量时，可在全局配置里将 `[checkpoints]` 下的 `max_snapshots` 设为正数。超出上限后会清理最早的工作区快照。
 
 新快照跳过各级目录中的 `.turbo/cache`。`/checkpoints` 显示快照中普通文件的逻辑大小，写时复制的快照可以共享磁盘块。选中未记录大小的旧快照，按 `s` 可单独统计，Esc 可取消。旧快照继续支持恢复。

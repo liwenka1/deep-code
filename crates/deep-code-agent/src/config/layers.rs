@@ -396,6 +396,7 @@ struct ApprovalSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct CheckpointsSection {
+    enabled: Option<bool>,
     max_snapshots: Option<usize>,
     #[serde(flatten)]
     unknown: UnknownKeys,
@@ -682,6 +683,13 @@ fn apply_file_overlay(
             reject_project("stream.max_bytes");
         } else {
             config.stream_max_bytes = value;
+        }
+    }
+    if let Some(value) = file.checkpoints.enabled {
+        if project {
+            reject_project("checkpoints.enabled");
+        } else {
+            config.checkpoints_enabled = value;
         }
     }
     if let Some(value) = file.checkpoints.max_snapshots {

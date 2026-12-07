@@ -1188,3 +1188,37 @@ async fn concurrent_and_stale_resumes_cannot_overwrite_the_current_session() {
         .shutdown()
         .await;
 }
+
+#[tokio::test]
+async fn disabling_capture_leaves_saved_rounds_available_to_restore() {
+    let workspace = tempfile::tempdir().unwrap();
+    let ws = crate::paths::canonicalize(workspace.path()).unwrap();
+    std::fs::write(ws.join("src.txt"), "original").unwrap();
+    let config = AgentConfig::builtin();
+    let original = launch_runtime(&config, ws.clone(), None).unwrap();
+    let id = crate::SessionId::parse(original.session_id.as_ref().unwrap()).unwrap();
+    let mut turn = original.handle.start_turn("hello").await;
+    while turn.recv().await.is_some() {}
+    original.shutdown().await;
+    let store = JsonSessionStore::for_workspace(&ws).unwrap();
+    let record = store.load(&id).unwrap();
+    assert_eq!(record.checkpoints.len(), 1);
+    let checkpoint = record.checkpoints[0].id.clone();
+    let disabled = AgentConfig {
+        checkpoints_enabled: false,
+        ..config
+    };
+    let resumed = launch_runtime(&disabled, ws, Some(record)).unwrap();
+    let mut turn = resumed.handle.start_turn("another turn").await;
+    while turn.recv().await.is_some() {}
+    let fork = resumed
+        .handle
+        .prepare_restore(&id, &checkpoint.0, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(
+        std::fs::read(fork.record().workspace.join("src.txt")).unwrap(),
+        b"original"
+    );
+    resumed.shutdown().await;
+    assert_eq!(store.load(&id).unwrap().checkpoints.len(), 1);
+}

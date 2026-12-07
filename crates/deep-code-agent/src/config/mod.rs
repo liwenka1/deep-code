@@ -120,6 +120,8 @@ pub struct AgentConfig {
     /// Only env and the global config file may set this — project files are
     /// ignored (a repo must not disarm gates).
     pub approval_auto_allow: Vec<String>,
+    /// Capture a workspace snapshot after successful tool-enabled turns.
+    pub checkpoints_enabled: bool,
     /// Checkpoint retention cap: oldest snapshots beyond this count are
     /// pruned after each new snapshot (0 disables pruning).
     pub checkpoint_max_snapshots: usize,
@@ -205,6 +207,7 @@ impl AgentConfig {
             stream_total_timeout: Duration::from_secs(DEFAULT_STREAM_TOTAL_TIMEOUT_SECS),
             stream_max_bytes: DEFAULT_STREAM_MAX_BYTES,
             approval_auto_allow: Vec::new(),
+            checkpoints_enabled: true,
             checkpoint_max_snapshots: crate::checkpoint::DEFAULT_MAX_SNAPSHOTS,
             language: "auto".to_string(),
             notifications: true,

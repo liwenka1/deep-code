@@ -64,7 +64,10 @@
 # timeout_secs = 60
 
 [checkpoints]
-# Snapshot retention. A workspace snapshot is taken after each completed turn. Beyond
+# Disable automatic workspace snapshots in the global config. Previously saved
+# restore points stay available. Pure chat skips automatic snapshots.
+# enabled = true
+# Snapshot retention. Beyond
 # this count the oldest are deleted. The default (0) keeps every snapshot.
 # A warning appears when the volume has both under 5 GiB and under 5% available.
 # max_snapshots = 20

@@ -376,7 +376,7 @@ fn project_layer_rejects_runtime_behavior_knobs() {
     let project_dir = tempfile::tempdir().unwrap();
     let project = write_config(
         project_dir.path(),
-        "[context]\ncompaction_threshold = 1\n[stream]\nmax_retries = 0\nchunk_timeout_secs = 1\ntotal_timeout_secs = 1\nmax_bytes = 1\n[checkpoints]\nmax_snapshots = 999\n",
+        "[context]\ncompaction_threshold = 1\n[stream]\nmax_retries = 0\nchunk_timeout_secs = 1\ntotal_timeout_secs = 1\nmax_bytes = 1\n[checkpoints]\nenabled = false\nmax_snapshots = 999\n",
     );
 
     let loaded = AgentConfig::load_with(None, Some(project), &no_env);
@@ -395,6 +395,7 @@ fn project_layer_rejects_runtime_behavior_knobs() {
         builtin.stream_total_timeout
     );
     assert_eq!(loaded.config.stream_max_bytes, builtin.stream_max_bytes);
+    assert!(loaded.config.checkpoints_enabled);
     assert_eq!(
         loaded.config.checkpoint_max_snapshots,
         builtin.checkpoint_max_snapshots
@@ -405,6 +406,7 @@ fn project_layer_rejects_runtime_behavior_knobs() {
         "stream.chunk_timeout_secs",
         "stream.total_timeout_secs",
         "stream.max_bytes",
+        "checkpoints.enabled",
         "checkpoints.max_snapshots",
     ] {
         assert!(
@@ -942,5 +944,18 @@ fn ui_notifications_default_on_and_any_layer_may_turn_them_off() {
     assert!(
         !loaded.config.notifications,
         "a UI preference may come from the project file"
+    );
+}
+
+#[test]
+fn the_global_config_can_disable_capture_without_changing_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = write_config(dir.path(), "[checkpoints]\nenabled = false\n");
+    let loaded = AgentConfig::load_with(Some(global), None, &no_env);
+    assert!(loaded.report.warnings.is_empty());
+    assert!(!loaded.config.checkpoints_enabled);
+    assert_eq!(
+        loaded.config.checkpoint_max_snapshots,
+        AgentConfig::builtin().checkpoint_max_snapshots
     );
 }
