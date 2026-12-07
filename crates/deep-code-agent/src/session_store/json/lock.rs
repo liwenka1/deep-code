@@ -5,6 +5,7 @@ use super::*;
 
 const LOCK_FILE: &str = ".store.lock";
 
+#[derive(Debug)]
 pub(crate) struct StoreLock(std::fs::File);
 
 impl StoreLock {

@@ -74,6 +74,7 @@ pub struct JsonSessionStore {
     /// session store even if the workspace path is replaced.
     state: Arc<Dir>,
     directory: Arc<Dir>,
+    pub(crate) writer: Option<Arc<StoreLock>>,
     /// A bounded sample of records `list()` refused to return, one per line.
     /// Collected instead of printed: library stderr cannot be shown by the
     /// caller that asked for the list, and in the TUI it was swallowed by the
@@ -101,8 +102,64 @@ impl JsonSessionStore {
             workspace: workspace.to_path_buf(),
             state: Arc::new(state),
             directory: Arc::new(directory),
+            writer: None,
             diagnostics: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    /// Hold a per-session writer lock across the entire runtime, including idle
+    /// time. Readers and independent sessions continue to use the store normally.
+    pub(crate) fn claim_writer(
+        &mut self,
+        id: &SessionId,
+        inherited: Option<Arc<StoreLock>>,
+    ) -> std::io::Result<()> {
+        validate_session_id(id.as_str()).map_err(std::io::Error::other)?;
+        let name = format!(".writer-{}.lock", id.as_str());
+        let lock = if let Some(lock) = inherited {
+            if !crate::pinned_dir::same_file(
+                &cap_std::fs::Metadata::from_file(lock.file())?,
+                &self.directory.symlink_metadata(&name)?,
+            ) {
+                return Err(std::io::Error::other(
+                    "session writer lock changed during reconfiguration",
+                ));
+            }
+            lock
+        } else {
+            Arc::new(StoreLock::try_named_exclusive(&self.directory, &name)?.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("session {} is already open for writing; close its active runtime before resuming", id.as_str()))
+            })?)
+        };
+        self.writer = Some(lock);
+        Ok(())
+    }
+
+    /// The index is atomically replaced. Re-read after claiming the writer to
+    /// close the gap between listing/loading a record and mounting its runtime.
+    pub(crate) fn verify_resume_revision(&self, record: &SessionRecord) -> std::io::Result<()> {
+        let path = self.path_for(&record.id).map_err(std::io::Error::other)?;
+        match self.read_while_locked(&path, None) {
+            Ok((current, _)) => {
+                let current =
+                    Self::bind_loaded_id(current, &record.id).map_err(std::io::Error::other)?;
+                if current.record_mac != record.record_mac {
+                    return Err(std::io::Error::other(format!(
+                        "session {} changed since it was loaded; reload it before resuming",
+                        record.id.as_str()
+                    )));
+                }
+                Ok(())
+            }
+            Err(SessionStoreError::NotFound { .. })
+                if !self
+                    .was_deleted(&record.id)
+                    .map_err(std::io::Error::other)? =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(std::io::Error::other(error)),
+        }
     }
 
     pub(super) fn index_directory(&self) -> &Dir {
@@ -801,7 +858,14 @@ impl JsonSessionStore {
         id: &SessionId,
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<(SessionRecord, usize), SessionStoreError> {
-        let (mut record, bytes) = self.read_sized(&self.path_for(id)?, cancel)?;
+        let (record, bytes) = self.read_sized(&self.path_for(id)?, cancel)?;
+        Ok((Self::bind_loaded_id(record, id)?, bytes))
+    }
+
+    fn bind_loaded_id(
+        mut record: SessionRecord,
+        id: &SessionId,
+    ) -> Result<SessionRecord, SessionStoreError> {
         // The FILENAME is authoritative for the id, not the record's stored one.
         // A session file copied to a new name (a "fork") keeps the original's id
         // inside it; without this, the resumed runtime would save back under that
@@ -823,7 +887,7 @@ impl JsonSessionStore {
                 })?,
             );
         }
-        Ok((record, bytes))
+        Ok(record)
     }
 }
 

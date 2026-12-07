@@ -71,6 +71,9 @@ pub enum AgentError {
     )]
     UnknownModel,
 
+    #[error("{0}")]
+    Session(#[from] std::io::Error),
+
     #[error("missing DeepSeek API key")]
     MissingApiKey,
 
@@ -131,6 +134,7 @@ impl AgentError {
                 TextId::ErrRequestTimeout,
                 &[("seconds", &seconds.to_string())],
             ),
+            Self::Session(error) => error.to_string(),
             Self::Attachment(message) => message.clone(),
             Self::RetryUnavailable => tr(lang, TextId::RetryMissing).to_string(),
             Self::StreamStalled { seconds } => tr_with(

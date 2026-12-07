@@ -33,6 +33,7 @@ fn build_persistence(store: JsonSessionStore, record: SessionRecord) -> Arc<Pers
 pub struct LiveSessionSnapshot {
     pub(crate) record: SessionRecord,
     pub(crate) persisted: bool,
+    pub(crate) writer: Option<Arc<crate::session_store::StoreLock>>,
     pub(crate) state: LiveSessionState,
 }
 
@@ -209,6 +210,10 @@ impl AgentRuntime {
         Ok(LiveSessionSnapshot {
             record,
             persisted: self.persistence.is_some(),
+            writer: self
+                .persistence
+                .as_ref()
+                .and_then(|p| p.store.as_ref()?.writer.clone()),
             state: LiveSessionState {
                 session_approved: state.session_approved.clone(),
                 session_trusted_shell_prefixes: state.session_trusted_shell_prefixes.clone(),

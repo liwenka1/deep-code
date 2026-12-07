@@ -28,7 +28,6 @@ const SAVE_RETRY_BACKOFF: &[Duration] = &[
 enum Command {
     Save,
     Flush(oneshot::Sender<()>),
-    #[cfg(test)]
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -95,8 +94,7 @@ impl PersistenceActorHandle {
     }
 
     /// Wait until pending saves complete and stop the actor.
-    #[cfg(test)]
-    pub(super) async fn shutdown(self) {
+    pub(super) async fn shutdown(&self) {
         let (ack, rx) = oneshot::channel();
         if self.tx.send(Command::Shutdown(ack)).is_err() {
             return;
@@ -131,11 +129,15 @@ async fn actor_loop(
                 Err(error) => *slot = Some(error.to_string()),
             }
         }
+        if shutdown {
+            drop(store);
+            for ack in acks {
+                let _ = ack.send(());
+            }
+            return;
+        }
         for ack in acks {
             let _ = ack.send(());
-        }
-        if shutdown {
-            return;
         }
     }
 }
@@ -203,15 +205,11 @@ fn absorb(
             *pending_save = true;
             acks.push(ack);
         }
-        #[cfg(test)]
         Command::Shutdown(ack) => {
-            *pending_save = true;
             acks.push(ack);
             *shutdown = true;
         }
     }
-    #[cfg(not(test))]
-    let _ = shutdown;
 }
 
 #[cfg(test)]

@@ -245,7 +245,7 @@ pub fn relaunch_runtime(
 ) -> std::io::Result<LaunchedRuntime> {
     validate_launch_model(config)?;
     let warnings = validate_inherited_roots(&mut roots)?;
-    let mut launched = launch_runtime_pinned(config, roots, resume);
+    let mut launched = launch_runtime_pinned(config, roots, resume)?;
     launched.warnings.splice(0..0, warnings);
     Ok(launched)
 }
@@ -320,7 +320,10 @@ pub fn prepare_runtime_reconfiguration(
     let skills = Arc::new(discover_in_workspace(&roots.primary));
     record.set_system_prompt(runtime_system_prompt(&roots, &instructions, &skills));
     let store = match JsonSessionStore::for_pinned_workspace(&roots.primary) {
-        Ok(store) => Some(store),
+        Ok(mut store) => {
+            store.claim_writer(&record.id, snapshot.writer)?;
+            Some(store)
+        }
         Err(error) if snapshot.persisted => return Err(std::io::Error::other(error)),
         Err(error) => {
             warnings.push(format!(
@@ -379,14 +382,14 @@ pub fn launch_runtime(
             *extra = canonical;
         }
     }
-    Ok(launch_runtime_pinned(config, roots, resume))
+    Ok(launch_runtime_pinned(config, roots, resume)?)
 }
 
 fn launch_runtime_pinned(
     config: &AgentConfig,
     mut roots: WorkspaceRoots,
     resume: Option<SessionRecord>,
-) -> LaunchedRuntime {
+) -> std::io::Result<LaunchedRuntime> {
     let parent_cancel = CancellationToken::new();
     // `--add-dir $(pwd)` and friends: an extra equal to the primary grants
     // nothing (the workspace is always writable) and would list the workspace
@@ -430,7 +433,7 @@ fn launch_runtime_pinned(
             instructions,
             skills,
         );
-        return launch_fresh(client, parts, config, &prompt, &parent_cancel);
+        return Ok(launch_fresh(client, parts, config, &prompt, &parent_cancel));
     }
 
     let parts = LaunchParts::fresh(
@@ -440,13 +443,13 @@ fn launch_runtime_pinned(
         instructions,
         skills,
     );
-    launch_fresh(
+    Ok(launch_fresh(
         EchoClient::new(ui_lang),
         parts,
         config,
         &prompt,
         &parent_cancel,
-    )
+    ))
 }
 
 /// Launch a new (non-resumed) runtime for any client: persist the session if
@@ -609,10 +612,13 @@ fn prepare_persisted_session(
     roots: &WorkspaceRoots,
     system_prompt: &str,
 ) -> Result<(JsonSessionStore, SessionRecord), String> {
-    let store = JsonSessionStore::for_pinned_workspace(&roots.primary)
+    let mut store = JsonSessionStore::for_pinned_workspace(&roots.primary)
         .map_err(|error| error.to_string())?;
     let mut record = SessionRecord::new(roots.primary.clone(), system_prompt)
         .with_extra_roots(roots.extras.clone());
+    store
+        .claim_writer(&record.id, None)
+        .map_err(|error| error.to_string())?;
     if tools_enabled() {
         record.workspace_baseline = crate::WorkspaceBaseline::capture(&roots.primary);
     }
@@ -687,23 +693,24 @@ fn launch_resumed(
     caller_workspace: PathBuf,
     cli_extras: Vec<PathBuf>,
     parent_cancel: &CancellationToken,
-) -> LaunchedRuntime {
+) -> std::io::Result<LaunchedRuntime> {
     let fallback_roots = WorkspaceRoots::new(caller_workspace.clone(), cli_extras.clone());
     let mut session = match prepare_resumed_session(record, caller_workspace, cli_extras) {
         Ok(session) => session,
-        Err(error) => {
-            let mut launched = launch_runtime_pinned(config, fallback_roots, None);
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            let mut launched = launch_runtime_pinned(config, fallback_roots, None)?;
             launched.warnings.insert(
                 0,
                 format!("{error}; starting a new session and preserving the original file"),
             );
-            return launched;
+            return Ok(launched);
         }
+        Err(error) => return Err(error),
     };
     let Some(store) = session.store.as_ref() else {
-        let mut launched = launch_runtime_pinned(config, session.roots, None);
+        let mut launched = launch_runtime_pinned(config, session.roots, None)?;
         launched.warnings.splice(0..0, session.warnings);
-        return launched;
+        return Ok(launched);
     };
     // Save refreshed grants and prompt even when the caller exits before its
     // first turn. Cancellable UI preparation instead defers this until commit.
@@ -712,7 +719,7 @@ fn launch_resumed(
             .warnings
             .push(format!("failed to persist resumed session grants: {error}"));
     }
-    finish_resume(config, session, parent_cancel)
+    Ok(finish_resume(config, session, parent_cancel))
 }
 
 fn prepare_resumed_session(
@@ -734,6 +741,17 @@ fn prepare_resumed_session(
             ),
         ));
     }
+    let store = match JsonSessionStore::for_pinned_workspace(&caller_workspace) {
+        Ok(mut store) => {
+            store.claim_writer(&record.id, None)?;
+            store.verify_resume_revision(&record)?;
+            Some(store)
+        }
+        Err(error) => {
+            warnings.insert(0, format!("session store unavailable: {error}"));
+            None
+        }
+    };
     // Do the grants in this record actually come from this host?
     //
     // The floor below can only refuse what is *categorically* off limits —
@@ -911,14 +929,6 @@ fn prepare_resumed_session(
     let instructions = ProjectInstructions::load(&roots.primary);
     warnings.extend(instructions.warnings.iter().cloned());
     let skills = Arc::new(discover_in_workspace(&roots.primary));
-    let workspace = record.workspace.clone();
-    let store = match JsonSessionStore::for_pinned_workspace(&workspace) {
-        Ok(store) => Some(store),
-        Err(error) => {
-            warnings.insert(0, format!("session store unavailable: {error}"));
-            None
-        }
-    };
     let mut prompt = runtime_system_prompt(&roots, &instructions, &skills);
     let evidence = store
         .as_ref()

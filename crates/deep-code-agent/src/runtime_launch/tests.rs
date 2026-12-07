@@ -1151,3 +1151,40 @@ fn compact_instructions_are_wired_from_agents_md_into_the_launch() {
         Some("- keep the unpushed commit list".to_string())
     );
 }
+
+#[tokio::test]
+async fn concurrent_and_stale_resumes_cannot_overwrite_the_current_session() {
+    let workspace = tempfile::tempdir().unwrap();
+    let ws = crate::paths::canonicalize(workspace.path()).unwrap();
+    let config = AgentConfig::builtin();
+    let original = launch_runtime(&config, ws.clone(), None).unwrap();
+    let store = JsonSessionStore::for_workspace(&ws).unwrap();
+    let id = crate::SessionId::parse(original.session_id.as_ref().unwrap()).unwrap();
+    let stale = store.load(&id).unwrap();
+    let error = launch_runtime(&config, ws.clone(), Some(stale.clone()))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("already open for writing"));
+    let snapshot = original.handle.live_snapshot().await.unwrap();
+    let replacement =
+        prepare_runtime_reconfiguration(&config, ws.clone().into(), snapshot).unwrap();
+    original.shutdown().await;
+    assert!(prepare_runtime_resume(&config, ws.clone().into(), stale.clone()).is_err());
+    replacement.shutdown().await;
+    let mut next = store.load(&id).unwrap();
+    next.entries
+        .push(Arc::new(crate::SessionEntry::user("new work")));
+    store.save(&mut next).unwrap();
+    let error = launch_runtime(&config, ws.clone(), Some(stale))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("changed since it was loaded"),
+        "{error}"
+    );
+    assert_eq!(store.load(&id).unwrap(), next);
+    launch_runtime(&config, ws, Some(next))
+        .unwrap()
+        .shutdown()
+        .await;
+}
