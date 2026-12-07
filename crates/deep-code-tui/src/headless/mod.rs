@@ -899,6 +899,7 @@ mod tests {
             std::process::exit(code);
         }
 
+        let home = tempfile::tempdir().unwrap();
         for intent in ["new", "continue"] {
             for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 let workspace = tempfile::tempdir().unwrap();
@@ -914,6 +915,8 @@ mod tests {
                         "headless::tests::initialization_stays_interruptible_after_continue_scan",
                     ])
                     .env(CHILD, intent)
+                    .env("HOME", home.path())
+                    .env("DEEPSEEK_API_KEY", "fixture-key")
                     .current_dir(workspace.path())
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
