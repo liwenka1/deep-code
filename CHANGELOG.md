@@ -13,11 +13,17 @@ Entries marked **Security:** change security-relevant behavior.
 - `/restore` opens a round picker and branches from a saved checkpoint into an independent conversation and sibling workspace. Press `V` or run `/restore view N` to read saved messages and tool results from a round, including archived rounds.
   Legacy checkpoints mark the start of a round. Restore reports missing attachments and history from older compactions that saved only a summary.
 - **Security:** Restored workspaces apply the stricter sandbox, approval, LSP, and turn budget limits from the running session and the project configuration on disk. The first restored window uses the merged approval mode, and the limits persist across resumes.
-- Successful rounds save workspace snapshots and keep them by default. Deleting a session reclaims snapshots after their last saved reference. Subsequent session saves and deletions retry deferred cleanup. A deletion reports an error while the transcript still awaits erasure. On Linux Btrfs, each workspace reserves 256 KiB for deletion under quota pressure. An open session reports a save error if another process deletes it. Set a positive `[checkpoints] max_snapshots` in the global config to prune the oldest snapshots. Shell logs referenced by saved conversations remain available for restore.
+- Successful tool-enabled rounds save workspace snapshots and keep them by default. Set `enabled = false` in the global `[checkpoints]` section to disable automatic capture. Pure chat skips capture. Previously saved rounds remain available. Deleting a session reclaims snapshots after their last saved reference. Subsequent session saves and deletions retry deferred cleanup. A deletion reports an error while the transcript still awaits erasure. On Linux Btrfs, each workspace reserves 256 KiB for deletion under quota pressure. An open session reports a save error if another process deletes it. Set a positive `[checkpoints] max_snapshots` in the global config to prune the oldest snapshots. Shell logs referenced by saved conversations remain available for restore.
 - Compaction retains original messages and tool records in the archive and uses the current session model for summaries. Deleting a session reclaims archives that no other session references.
   Exporting a session again after deleting its destination copy creates a fresh session ID. Later exports update that copy.
 - `/retry` returns a failed submission's editable text and saved images to the composer. A queued or running retry reserves its prior drafts. Provider acceptance removes those drafts from the retry list. Failure or cancellation releases the reservation. The session keeps up to 32 drafts within a 4 MiB budget for text, diagnostics, and attachment references.
   DeepSeek validates images in new submissions. Historical images can be omitted during replay with the reason recorded.
+- File edits publish after the full replacement has been written. A failed write preserves the previous contents.
+- A session accepts one active writer. Concurrent resumes and attempts to resume an outdated record return an error.
+- Snapshots include regular files named `build`, `dist`, or `target`. The Rust in-place restore APIs are deprecated in favor of restoring to a sibling workspace.
+- In headless mode, stdin, initialization, turn execution, and output share one timeout. Startup errors produce a JSON report or a final `print.result` event.
+- Parent handoffs include recorded file edits and command results from delegated agents, with references to the child call and parent dispatch.
+- Release builds recover panics caught at the turn and sub-agent boundaries.
 
 ## [0.5.5] - 2026-11-22
 

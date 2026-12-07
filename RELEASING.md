@@ -20,6 +20,10 @@ CHANGELOG。上一次准备的 tag 如果尚未发布到 npm，已审阅的条�
 
 ---
 
+## 封版后的模型目录维护
+
+模型目录随二进制分发。DeepSeek 调整模型名称、价格、上下文或推理档位时，可以单独发补丁版本。对照目录文件开头列出的官方资料，更新对应条目和受影响的兼容性测试。运行 `cargo test --locked -p deep-code-agent model_registry`，再用新构建的 `deep-code doctor --json` 核对用户看到的模型与计价信息。把变化记入 `CHANGELOG.md` 后，沿用上面的 Release Prep 流程。[模型目录](crates/deep-code-agent/assets/models.toml)
+
 ## 五个阶段
 
 ```
