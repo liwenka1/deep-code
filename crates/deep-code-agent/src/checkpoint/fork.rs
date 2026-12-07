@@ -145,13 +145,13 @@ impl WorkspaceCopy<'_> {
                 let entry = entry?;
                 let name = entry.file_name();
                 let relative = relative.join(&name);
+                let kind = entry.file_type()?;
                 if restore_reserved(&source, &name)?
                     || restore_reserved(&target, &name)?
-                    || (self.fork.is_some() && should_skip(&relative))
+                    || (self.fork.is_some() && should_skip(&relative, kind.is_dir()))
                 {
                     continue;
                 }
-                let kind = entry.file_type()?;
                 if self.fork.is_none()
                     && let Ok(meta) = target.symlink_metadata(&name)
                 {

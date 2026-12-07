@@ -32,15 +32,13 @@ const OWNED_STORAGE_DIRS: usize = 2;
 /// in the selected checkpoint, including entries from older capture policies.
 ///
 /// These names are unambiguous — a `.venv`, `__pycache__` or `node_modules` at
-/// ANY depth is generated — so they are matched on every path component. The
+/// ANY depth is generated — so they are pruned wherever a directory has that name. The
 /// genuinely ambiguous names (`build`, `dist`) live in [`SKIP_DIRS_TOP_LEVEL`]
 /// instead and match only at the workspace root, so a hand-edited
 /// `scripts/build/release.sh` or `docs/dist/` is snapshotted and rolled back
 /// rather than silently left behind. A workspace whose *tracked* tree is itself
 /// enormous is bounded separately by [`MAX_SNAPSHOT_ENTRIES`].
 const SKIP_DIRS: &[&str] = &[
-    ".git",
-    ".deep-code",
     "target",
     "node_modules",
     // Python
@@ -102,6 +100,14 @@ impl CheckpointId {
     #[must_use]
     pub fn reuses_snapshot(&self) -> bool {
         self.storage_name() != self.0
+    }
+
+    // Older captures skipped generated names even when the entry was a file.
+    fn captures_generated_filenames(&self) -> bool {
+        self.storage_name()
+            .rsplit('_')
+            .nth(1)
+            .is_some_and(|part| part.starts_with("v2-"))
     }
 
     pub(crate) fn storage_name(&self) -> &str {
@@ -239,6 +245,7 @@ impl CheckpointStore {
         if self.max_snapshots == 0
             && !self.oversized.load(Ordering::Relaxed)
             && let Some(previous) = previous
+            && previous.captures_generated_filenames()
             && let Some(logical_bytes) = reuse::match_previous(self, previous, cancel)
         {
             return Ok(SnapshotOutcome::Created {
@@ -295,7 +302,7 @@ impl CheckpointStore {
             }));
         }
         let id = format!(
-            "{}_{}_{}",
+            "{}_v2-{}_{}",
             sanitize_label(label),
             uuid::Uuid::new_v4().simple(),
             SystemTime::now()
@@ -416,7 +423,13 @@ impl CheckpointStore {
         // failed and nothing told them their workspace had just been partly
         // emptied.
         let mut kept = Vec::new();
-        clear_workspace_contents(workspace, source, &mut kept).map_err(|error| {
+        clear_workspace_contents(
+            workspace,
+            source,
+            id.captures_generated_filenames(),
+            &mut kept,
+        )
+        .map_err(|error| {
             ToolError::exec_failed(
                 "checkpoint",
                 format!(
@@ -538,33 +551,21 @@ fn sanitize_label(label: &str) -> String {
 }
 
 // These paths are also omitted when creating an isolated restore copy.
-fn should_skip(rel: &Path) -> bool {
-    // Unambiguous generated names at any depth.
-    let any_depth = rel.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|part| SKIP_DIRS.contains(&part))
-    });
-    if any_depth {
-        return true;
-    }
-    // Ambiguous names (`build`, `dist`) only at the workspace root: `rel` is
-    // relative to the workspace, so "top level" is a single-component path whose
-    // one component is in the list.
-    let mut components = rel.components();
-    let (first, rest) = (components.next(), components.next());
-    matches!(
-        (first, rest),
-        (Some(std::path::Component::Normal(name)), None)
-            if name.to_str().is_some_and(|part| SKIP_DIRS_TOP_LEVEL.contains(&part))
-    )
+fn should_skip(rel: &Path, is_dir: bool) -> bool {
+    let Some(name) = rel.file_name().and_then(|part| part.to_str()) else {
+        return false;
+    };
+    // Every traversal prunes a skipped directory before visiting its children.
+    matches!(name, ".git" | ".deep-code")
+        || (is_dir
+            && (SKIP_DIRS.contains(&name)
+                || (rel.parent() == Some(Path::new("")) && SKIP_DIRS_TOP_LEVEL.contains(&name))))
 }
 
 // Old snapshots can contain Turbo cache files. Forks replay those files, and
 // an in-place restore overlays only the entries that were actually captured.
 fn skip_capture(rel: &Path, is_dir: bool) -> bool {
-    should_skip(rel) || (is_dir && rel.ends_with(".turbo/cache"))
+    should_skip(rel, is_dir) || (is_dir && rel.ends_with(".turbo/cache"))
 }
 
 // These are live store and repository internals, including on case-folding volumes.
@@ -926,6 +927,7 @@ const _: () = assert!(
 fn clear_workspace_contents(
     workspace: &Dir,
     snapshot: &Dir,
+    captures_generated_filenames: bool,
     report: &mut Vec<String>,
 ) -> Result<(), ToolError> {
     enum Visit {
@@ -978,7 +980,9 @@ fn clear_workspace_contents(
             let kind = entry
                 .file_type()
                 .map_err(|e| checkpoint_error("stat workspace entry", e))?;
-            let overlay = overlay || skip_capture(&relative, kind.is_dir());
+            let overlay = overlay
+                || skip_capture(&relative, kind.is_dir())
+                || (!captures_generated_filenames && should_skip(&relative, true));
             if overlay && !snapshot_covers(snapshot, &relative) {
                 kept = true;
                 continue;

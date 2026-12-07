@@ -1284,3 +1284,41 @@ fn retired_sweep_rotates_past_a_full_page_that_survived_the_last_purge() {
         1
     );
 }
+
+#[test]
+fn generated_names_on_regular_files_survive_capture_and_fork() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(root.join("build"), "build script").unwrap();
+    fs::write(root.join("docs/target"), "supported platforms").unwrap();
+    fs::write(root.join("docs/.git"), "worktree metadata").unwrap();
+    let store = CheckpointStore::new(root).unwrap();
+    let (id, _) = store.snapshot_created("after_turn").unwrap();
+    let fork = tempfile::tempdir().unwrap();
+    let dest = crate::paths::canonicalize(fork.path()).unwrap();
+    store
+        .copy_for_fork(&id, &dest, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(fs::read(dest.join("build")).unwrap(), b"build script");
+    assert_eq!(
+        fs::read(dest.join("docs/target")).unwrap(),
+        b"supported platforms"
+    );
+    assert!(!dest.join("docs/.git").exists());
+
+    fs::write(root.join("dist"), "created later").unwrap();
+    fs::write(root.join("build"), "changed").unwrap();
+    store.restore(&id).unwrap();
+    assert!(!root.join("dist").exists());
+    assert_eq!(fs::read(root.join("build")).unwrap(), b"build script");
+
+    let legacy = CheckpointId("after_turn_1".into());
+    fs::create_dir(root.join(".deep-code/checkpoints").join(&legacy.0)).unwrap();
+    store.restore(&legacy).unwrap();
+    assert_eq!(fs::read(root.join("build")).unwrap(), b"build script");
+    assert_eq!(
+        fs::read(root.join("docs/target")).unwrap(),
+        b"supported platforms"
+    );
+}
