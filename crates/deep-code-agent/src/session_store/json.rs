@@ -118,12 +118,11 @@ impl JsonSessionStore {
         id: &SessionId,
         inherited: Option<Arc<StoreLock>>,
     ) -> std::io::Result<()> {
-        validate_session_id(id.as_str()).map_err(std::io::Error::other)?;
-        let name = format!(".writer-{}.lock", id.as_str());
         let lock = if let Some(lock) = inherited {
+            let name = writer_name(id)?;
             if !crate::pinned_dir::same_file(
                 &cap_std::fs::Metadata::from_file(lock.file())?,
-                &self.directory.symlink_metadata(&name)?,
+                &self.directory.symlink_metadata(name)?,
             ) {
                 return Err(std::io::Error::other(
                     "session writer lock changed during reconfiguration",
@@ -131,12 +130,32 @@ impl JsonSessionStore {
             }
             lock
         } else {
-            Arc::new(StoreLock::try_named_exclusive(&self.directory, &name)?.ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("session {} is already open for writing; close its active runtime before resuming", id.as_str()))
-            })?)
+            self.open_writer(id)?
         };
         self.writer = Some(Arc::new(std::sync::Mutex::new(Some(lock))));
         Ok(())
+    }
+
+    fn open_writer(&self, id: &SessionId) -> std::io::Result<Arc<StoreLock>> {
+        let name = writer_name(id)?;
+        StoreLock::try_named_exclusive(&self.directory, &name)?.map(Arc::new).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("session {} is already open for writing; close its active runtime before resuming", id.as_str()))
+        })
+    }
+
+    /// A plain store can publish directly or update an exported copy. Reserve
+    /// the same writer as the runtime before publishing its index.
+    fn publication_writer(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<Arc<StoreLock>>, SessionStoreError> {
+        if !self.is_primary() {
+            return Ok(None);
+        }
+        match self.live_writer().map_err(store_io)? {
+            Some(writer) => Ok(Some(writer)),
+            None => self.open_writer(id).map(Some).map_err(store_io),
+        }
     }
 
     pub(crate) fn live_writer(&self) -> std::io::Result<Option<Arc<StoreLock>>> {
@@ -275,6 +294,11 @@ impl JsonSessionStore {
             ))
         })
     }
+}
+
+fn writer_name(id: &SessionId) -> std::io::Result<String> {
+    validate_session_id(id.as_str()).map_err(std::io::Error::other)?;
+    Ok(format!(".writer-{}.lock", id.as_str()))
 }
 
 fn write_atomic_in(
@@ -707,6 +731,7 @@ impl JsonSessionStore {
                 id: id.as_str().to_owned(),
             });
         }
+        let _writer = self.publication_writer(id)?;
         let cleanup = self.publish_prepared(session, &guard)?;
         drop(guard);
         self.finish_checkpoint_cleanup(cleanup);
@@ -738,6 +763,7 @@ impl JsonSessionStore {
         self.with_space_recovery(None, || {
             let guard = StoreLock::acquire(&self.directory, true, Some(cancel))?;
             record.id = self.export_identity(&original, cancel)?;
+            let _writer = self.publication_writer(&record.id)?;
             record.export_origin = (record.id != original).then(|| original.clone());
             let prepared = super::prepare_record(record)?;
             publish_archives(&guard)?;

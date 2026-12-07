@@ -190,6 +190,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saves_and_repeat_exports_respect_an_active_destination_writer() {
+        let source = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let store = JsonSessionStore::for_workspace(source.path()).unwrap();
+        let mut record = SessionRecord::new(store.workspace.clone(), "system");
+        store.save(&mut record).unwrap();
+        let target = JsonSessionStore::for_workspace(dest.path()).unwrap();
+        let exported = store.export_bundle(&record.id, dest.path()).unwrap();
+        let mut runtime = target.clone();
+        runtime.claim_writer(&exported.id, None).unwrap();
+        record
+            .entries
+            .push(Arc::new(crate::SessionEntry::user("updated")));
+        store.save(&mut record).unwrap();
+        assert!(target.save(&mut exported.clone()).is_err());
+        assert!(store.export_bundle(&record.id, dest.path()).is_err());
+        assert_eq!(target.load(&exported.id).unwrap(), exported);
+        runtime.release_writer();
+        assert_eq!(
+            store.export_bundle(&record.id, dest.path()).unwrap().id,
+            exported.id
+        );
+    }
+
+    #[test]
     fn retiring_a_runtime_releases_its_writer_while_read_handles_remain() {
         let workspace = tempfile::tempdir().unwrap();
         let mut first = JsonSessionStore::for_workspace(workspace.path()).unwrap();
