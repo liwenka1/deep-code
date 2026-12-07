@@ -6,9 +6,8 @@ fn reconfiguring_a_persisted_snapshot_requires_its_store_to_reopen() {
     let workspace = tempfile::tempdir().unwrap();
     let ws = crate::paths::canonicalize(workspace.path()).unwrap();
     let config = AgentConfig::builtin();
-    let snapshot = {
-        // Finish the actor and release its directory handles before simulating
-        // a store that can no longer be opened at the same workspace path.
+    let mut snapshot = {
+        // Finish the persistence actor before changing its store on disk.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -21,6 +20,9 @@ fn reconfiguring_a_persisted_snapshot_requires_its_store_to_reopen() {
             snapshot
         })
     };
+    // The snapshot retains the writer across shutdown. Windows can rename the
+    // sessions directory only after this fixture closes the lock file inside it.
+    drop(snapshot.writer.take());
     let sessions = ws.join(".deep-code/sessions");
     std::fs::rename(&sessions, ws.join("saved-sessions")).unwrap();
     std::fs::write(&sessions, "unavailable").unwrap();
