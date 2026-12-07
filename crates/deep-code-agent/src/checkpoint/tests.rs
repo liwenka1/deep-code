@@ -980,10 +980,10 @@ fn restore_preserves_file_extended_attributes_from_pinned_storage() {
     let store = CheckpointStore::new(temp.path()).unwrap();
     let file = temp.path().join("source");
     fs::write(&file, "captured").unwrap();
-    let xattr = |args: &[&str]| {
+    let xattr = |path: &Path, args: &[&str]| {
         let output = std::process::Command::new("/usr/bin/xattr")
             .args(args)
-            .arg(&file)
+            .arg(path)
             .output()
             .unwrap();
         assert!(
@@ -993,14 +993,29 @@ fn restore_preserves_file_extended_attributes_from_pinned_storage() {
         );
         output.stdout
     };
-    xattr(&["-w", "org.deepcode.checkpoint-test", "captured"]);
+    xattr(&file, &["-w", "org.deepcode.checkpoint-test", "captured"]);
+    fs::write(file.join("..namedfork/rsrc"), b"resource data").unwrap();
     let (id, _) = store.snapshot_created("after_turn").unwrap();
-    xattr(&["-d", "org.deepcode.checkpoint-test"]);
+    xattr(&file, &["-d", "org.deepcode.checkpoint-test"]);
+    let fork = tempfile::tempdir().unwrap();
+    store
+        .copy_for_fork(
+            &id,
+            &fork.path().canonicalize().unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
     store.restore(&id).unwrap();
-    assert_eq!(
-        xattr(&["-p", "org.deepcode.checkpoint-test"]),
-        b"captured\n"
-    );
+    for restored in [file, fork.path().join("source")] {
+        assert_eq!(
+            xattr(&restored, &["-p", "org.deepcode.checkpoint-test"]),
+            b"captured\n"
+        );
+        assert_eq!(
+            fs::read(restored.join("..namedfork/rsrc")).unwrap(),
+            b"resource data"
+        );
+    }
 }
 
 #[test]
@@ -1134,6 +1149,18 @@ fn windows_restore_replaces_nested_directories_and_preserves_ntfs_streams() {
     fs::write(&data, b"edited").unwrap();
     fs::remove_file(&ads).unwrap();
     fs::write(sub.join("extra"), b"extra").unwrap();
+    let fork = tempfile::tempdir().unwrap();
+    store
+        .copy_for_fork(
+            &id,
+            &crate::paths::canonicalize(fork.path()).unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(fork.path().join("src/asset.txt:Zone.Identifier")).unwrap(),
+        b"[ZoneTransfer]\r\nZoneId=3\r\n"
+    );
     store.restore(&id).unwrap();
     assert_eq!(fs::read(data).unwrap(), b"main stream");
     assert_eq!(fs::read(ads).unwrap(), b"[ZoneTransfer]\r\nZoneId=3\r\n");

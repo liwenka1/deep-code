@@ -809,18 +809,17 @@ mod cow {
         unsafe { libc::fclonefileat(source.as_raw_fd(), parent.as_raw_fd(), name.as_ptr(), 0) == 0 }
     }
 
-    pub(super) fn copy_metadata_and_data(
+    pub(super) fn copy_metadata(
         source: &cap_std::fs::File,
         dest: &cap_std::fs::File,
     ) -> std::io::Result<()> {
-        let flags = libc::COPYFILE_METADATA | libc::COPYFILE_DATA;
         // A null state asks fcopyfile to manage its own state.
         let copied = unsafe {
             libc::fcopyfile(
                 source.as_raw_fd(),
                 dest.as_raw_fd(),
                 std::ptr::null_mut(),
-                flags,
+                libc::COPYFILE_METADATA,
             )
         };
         if copied == 0 {

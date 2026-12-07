@@ -1,4 +1,6 @@
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(not(windows))]
+use std::io::{Read, Write};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::OpenOptions;
@@ -213,60 +215,96 @@ impl WorkspaceCopy<'_> {
             read.custom_flags(libc::O_NONBLOCK);
         }
         #[cfg(windows)]
-        if self.fork.is_none() {
+        {
             use cap_std::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
             read.share_mode(FILE_SHARE_READ);
         }
-        let mut input = retry_sharing_violation(|| source.open_with(name, &read))?;
+        let input = retry_sharing_violation(|| source.open_with(name, &read))?;
         let metadata = input.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::other("checkpoint file changed while copying"));
         }
         #[cfg(windows)]
-        if self.fork.is_none() {
-            return copy_windows_file(&input.into_std(), target, name);
-        }
-        #[cfg(target_os = "macos")]
-        if self.fork.is_none() && cow::clone_into(&input, target, name) {
-            return Ok(());
-        }
-        let mut create = OpenOptions::new();
-        create.write(true).create_new(true);
-        #[cfg(unix)]
         {
-            use cap_std::fs::{OpenOptionsExt, PermissionsExt};
-            create.mode(metadata.permissions().mode() & 0o600);
+            // CopyFileEx supplies its own buffer and copies every named stream.
+            let _ = buffer;
+            copy_windows_file(&input.into_std(), target, name, self.cancel)
         }
-        let mut output = retry_sharing_violation(|| target.open_with(name, &create))?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if self.fork.is_none() {
+        #[cfg(not(windows))]
+        {
+            let mut input = input;
             #[cfg(target_os = "macos")]
-            return cow::copy_metadata_and_data(&input, &output);
+            if !self.cancel.is_cancelled() && cow::clone_into(&input, target, name) {
+                return Ok(());
+            }
+            let mut create = OpenOptions::new();
+            create.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use cap_std::fs::{OpenOptionsExt, PermissionsExt};
+                create.mode(metadata.permissions().mode() & 0o600);
+            }
+            let mut output = retry_sharing_violation(|| target.open_with(name, &create))?;
             #[cfg(target_os = "linux")]
-            if cow::clone_content(&input, &output) {
+            if self.fork.is_none() && cow::clone_content(&input, &output) {
                 return output.set_permissions(metadata.permissions());
             }
-        }
-        loop {
-            self.check_cancelled()?;
-            let length = input.read(buffer)?;
-            if length == 0 {
-                break;
+            loop {
+                self.check_cancelled()?;
+                let length = input.read(buffer)?;
+                if length == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..length])?;
             }
-            output.write_all(&buffer[..length])?;
+            #[cfg(target_os = "macos")]
+            {
+                cow::copy_metadata(&input, &output)
+            }
+            #[cfg(not(target_os = "macos"))]
+            output.set_permissions(metadata.permissions())
         }
-        output.set_permissions(metadata.permissions())?;
-        Ok(())
     }
 }
 
 /// CopyFile preserves NTFS named streams. The input and destination directory
 /// stay open without delete sharing, and an existing destination is refused.
 #[cfg(windows)]
-fn copy_windows_file(input: &std::fs::File, target: &Dir, name: &Path) -> io::Result<()> {
+fn copy_windows_file(
+    input: &std::fs::File,
+    target: &Dir,
+    name: &Path,
+    cancel: &CancellationToken,
+) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::CopyFileW;
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::CopyFileExW,
+        System::WindowsProgramming::{
+            COPY_FILE_FAIL_IF_EXISTS, PROGRESS_CANCEL, PROGRESS_CONTINUE,
+        },
+    };
+
+    unsafe extern "system" fn progress(
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: u32,
+        _: u32,
+        _: HANDLE,
+        _: HANDLE,
+        data: *const std::ffi::c_void,
+    ) -> u32 {
+        // CopyFileEx calls back synchronously with our borrowed token.
+        if unsafe { &*data.cast::<CancellationToken>() }.is_cancelled() {
+            PROGRESS_CANCEL
+        } else {
+            PROGRESS_CONTINUE
+        }
+    }
+
     let source = winx::file::get_file_path(input)?;
     let destination = winx::file::get_file_path(&target.try_clone()?.into_std_file())?.join(name);
     let wide = |path: &Path| {
@@ -279,7 +317,17 @@ fn copy_windows_file(input: &std::fs::File, target: &Dir, name: &Path) -> io::Re
     let destination = wide(&destination);
     retry_sharing_violation(|| {
         // Both paths are NUL-terminated and live for the call.
-        if unsafe { CopyFileW(source.as_ptr(), destination.as_ptr(), 1) } != 0 {
+        if unsafe {
+            CopyFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                Some(progress),
+                std::ptr::from_ref(cancel).cast(),
+                std::ptr::null_mut(),
+                COPY_FILE_FAIL_IF_EXISTS,
+            )
+        } != 0
+        {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
