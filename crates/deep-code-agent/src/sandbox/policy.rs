@@ -87,8 +87,8 @@ impl SandboxPolicy {
     ///   name.
     /// - **The system temp roots** ([`system_roots`]) are spelled through
     ///   system symlinks (`/tmp` is `/private/tmp`, `$TMPDIR` lives under `/var`
-    ///   on macOS), so they are resolved here — but only through symlinks this
-    ///   user could not have planted ([`resolve_system_root`]). That also holds
+    ///   on macOS), so they are resolved here through trusted system aliases
+    ///   ([`resolve_system_root`]). That also holds
     ///   across sessions, where a pin taken at startup would have pinned a
     ///   symlink a previous session planted.
     ///
@@ -125,9 +125,8 @@ impl SandboxPolicy {
             if resolved.is_none() {
                 report_withheld_root(
                     root,
-                    "its path does not resolve through root-owned symlinks alone: a link a \
-                     non-root user owns (what a sandboxed command would plant), a link loop or \
-                     unreadable link, or a relative path",
+                    "its path contains an untrusted or unreadable symlink, a link loop, \
+                     or is relative",
                 );
             }
             resolved
@@ -238,14 +237,13 @@ fn resolve_pinned_root(root: &Path) -> Option<PathBuf> {
     }
 }
 
-/// A system temp root, resolved by following only the symlinks root owns — or
-/// `None` when its path runs through one this user could have planted.
+/// A system temp root, resolved through trusted system links only.
 ///
 /// A system root is MEANT to be reached through symlinks (`/tmp`, `/var` on
 /// macOS), so "resolves to itself" is no test for it. What a sandboxed command
 /// can put in its path is a symlink it owns; the system's own are owned by
-/// root. The cost is a `$TMPDIR` the user made a symlink themselves, which is
-/// indistinguishable from a planted one and is no longer granted.
+/// root. When this process is root too, ownership cannot distinguish the two.
+/// It then trusts only the OS aliases with their expected targets.
 ///
 /// Resolved here, one component at a time, rather than checked and then
 /// handed to `canonicalize`: a sandboxed background job swapping a link in and
@@ -279,6 +277,8 @@ fn resolve_system_root(root: &Path) -> Option<PathBuf> {
     push_components(&mut rest, root);
     let mut resolved = PathBuf::from("/");
     let mut links = 0;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let privileged = unsafe { libc::geteuid() } == 0;
     while let Some(name) = rest.pop() {
         if name == ".." {
             resolved.pop();
@@ -301,12 +301,28 @@ fn resolve_system_root(root: &Path) -> Option<PathBuf> {
             return None;
         }
         let target = std::fs::read_link(&candidate).ok()?;
+        if privileged && !privileged_system_alias(&candidate, &target) {
+            return None;
+        }
         if target.is_absolute() {
             resolved = PathBuf::from("/");
         }
         push_components(&mut rest, &target);
     }
     Some(resolved)
+}
+
+/// A privileged process can create root-owned links. Compare both ends of
+/// each platform alias before using it to resolve a system temp directory.
+#[cfg(unix)]
+fn privileged_system_alias(link: &Path, target: &Path) -> bool {
+    match (link.to_str(), target.to_str()) {
+        (Some("/tmp"), Some("private/tmp" | "/private/tmp"))
+        | (Some("/var"), Some("private/var" | "/private/var")) => cfg!(target_os = "macos"),
+        (Some("/dev/shm"), Some("../run/shm" | "/run/shm" | "../var/run/shm" | "/var/run/shm"))
+        | (Some("/var/run"), Some("../run" | "/run")) => cfg!(target_os = "linux"),
+        _ => false,
+    }
 }
 
 /// No backend confines writes by path here; resolved the ordinary way.
@@ -459,6 +475,20 @@ mod tests {
             resolve_system_root(&temp),
             Some(crate::paths::canonicalize(&temp).unwrap())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn privileged_system_aliases_require_the_expected_path_and_target() {
+        let allowed =
+            |link: &str, target: &str| privileged_system_alias(Path::new(link), Path::new(target));
+        assert_eq!(allowed("/tmp", "private/tmp"), cfg!(target_os = "macos"));
+        assert_eq!(allowed("/var", "/private/var"), cfg!(target_os = "macos"));
+        assert_eq!(allowed("/dev/shm", "/run/shm"), cfg!(target_os = "linux"));
+        assert_eq!(allowed("/var/run", "../run"), cfg!(target_os = "linux"));
+        assert!(!allowed("/tmp", "private/var"));
+        assert!(!allowed("/var/run", "/run/shm"));
+        assert!(!allowed("/custom", "/private/tmp"));
     }
 
     /// `/tmp` must be writable on unix even when the process temp dir is
