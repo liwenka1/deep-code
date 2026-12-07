@@ -103,10 +103,14 @@ impl JsonSessionStore {
             .workspace_path()
             .parent()
             .ok_or_else(|| restore_error("the workspace has no parent directory for a copy"))?;
-        let directory = tempfile::Builder::new()
-            .prefix("deep-code-restore-")
-            .tempdir_in(parent)
-            .map_err(restore_error)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("deep-code-restore-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir_in(parent).map_err(restore_error)?;
         let destination = crate::paths::canonicalize(directory.path()).map_err(restore_error)?;
         crate::config::write_project_restrictions(self.workspace_path(), &destination, active)
             .map_err(restore_error)?;

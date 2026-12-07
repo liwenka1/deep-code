@@ -418,6 +418,14 @@ fn preparing_or_abandoning_a_restore_never_publishes_a_partial_session() {
     let prepared = store.prepare_restore(&record.id, "1", &cancel).unwrap();
     let fork = prepared.record().workspace.clone();
     assert!(fork.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&fork).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
     drop(prepared);
     assert!(!fork.exists());
 
