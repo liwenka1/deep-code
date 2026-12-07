@@ -183,3 +183,59 @@ fn an_unwritable_session_store_fails_before_contacting_the_provider() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn a_positional_prompt_waits_for_the_first_piped_byte() {
+    use std::io::Write;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    // An offline startup error immediately after stdin is enough to tell
+    // whether the CLI advanced to configuration before the producer was ready.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-code"))
+        .args([
+            "-p",
+            "inspect the data",
+            "--output-format",
+            "json",
+            "--timeout",
+            "10",
+        ])
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("DEEP_CODE_MODEL", "unknown-test-model")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert!(child.try_wait().unwrap().is_none());
+    child.stdin.take().unwrap().write_all(b"late data").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(report["error"].as_str().unwrap().contains("unknown model"));
+}
+
+#[cfg(unix)]
+#[test]
+fn stdin_read_errors_are_reported_before_running_the_positional_prompt() {
+    let workspace = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_deep-code"))
+        .args(["-p", "inspect", "--output-format", "json"])
+        .current_dir(workspace.path())
+        .env("DEEP_CODE_MODEL", "unknown-test-model")
+        .stdin(std::fs::File::open(workspace.path()).unwrap())
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot read stdin")
+    );
+}

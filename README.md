@@ -146,7 +146,7 @@ deepcode -p "..." --output-format stream-json    # NDJSON, same envelopes as the
 - **Same approval rules as the CI bot.** Headless runs deny calls that would prompt and write one stderr line per denial. Choose `--permission-mode default|accept_edits|yolo` or grant standing consent through `approval.auto_allow` or `DEEP_CODE_APPROVAL_AUTO_ALLOW`. Policy denials take precedence.
 - **No tools at all**: `DEEP_CODE_DISABLE_TOOLS=1` (any non-empty value other than `0`/`false`/`off`/`no`) unmounts every tool — workspace, shell, web, skills and `todo_write` — so the turn is pure chat: the request carries no tool schemas, the model has nothing to call, and `deepcode doctor` reports `tools: enabled=false`. A desktop pet asks its question without handing a model your filesystem.
 - **Exit codes**: `0` finished / `1` error / `2` usage / `124` timeout (`--timeout SECS`) / `130` Ctrl-C.
-- When spawning a process with only a positional prompt, pass `Stdio::null()` or `stdin=subprocess.DEVNULL` so stdin reaches EOF immediately. Piped data follows the instruction under a `--- stdin ---` marker.
+- When spawning a process with only a positional prompt, pass `Stdio::null()` or `stdin=subprocess.DEVNULL` so stdin reaches EOF immediately. Deep Code reads a pipe through EOF and attaches its data under a `--- stdin ---` marker. An open pipe waits up to the headless deadline.
 - `--timeout` gives stdin, configuration, session loading, model and tool execution, and output delivery one wall-clock budget. The default is 900 seconds. Startup failures produce a JSON report or a single `print.result` envelope. A blocked output pipe exits with code `124`. A partially written JSON frame is the last frame on that pipe.
 - One-shot runs persist a session too: stderr prints the id, and `deepcode -c` picks the thread up interactively any time. If session storage is unavailable at startup, the command exits `1` before sending the prompt to the model. History compacts before reaching the storage limits. If the final save still fails, the report has `status: "error"` and the process exits `1`; the last valid snapshot is retained.
 
@@ -172,7 +172,6 @@ Use `/handoff` in the terminal or `deepcode session handoff <session_id>` in the
 - **Decide by `status`, not by the exit code.** A cancelled turn exits `1`, not `124`: the exit code says how the process ended, `status` says what happened to the turn. The codes are listed in the headless section above.
 - **Never use `-c` in a wrapper.** It means "the latest session in *this workspace*", so two calls racing on it adopt each other's thread. Start with `--new` (the default), keep `session_id`, continue with `--resume <id>`.
 - **`denied_approvals > 0` is not a bad answer.** A tool was refused because no human was there to approve it, and retrying fails the same way — widen `--permission-mode` or `approval.auto_allow`, or report the refusal.
-- **Close stdin when you spawn it** — see the bullet above: an inherited idle pipe costs 2 s on macOS/Linux and hangs on Windows.
 - `telemetry` also rides along as a diagnostic blob; it is not part of this contract.
 
 To let the agent writing your integration know all of this, paste the block below into the instruction file it reads (`AGENTS.md`, `.cursor/rules`, …):
@@ -182,8 +181,8 @@ Calling deep-code headless: spawn `deepcode -p "<instruction>" --timeout 300 --o
 and branch on `.status`. `.result` is the answer; `.error` says why when it is not "finished".
 `.denied_approvals > 0` means a tool was refused for want of a human — do not retry, fix the
 permission posture. Start with `--new` and keep `.session_id`; never `-c` (workspace-wide latest,
-races). Close stdin when spawning: an idle inherited pipe costs 2s on macOS/Linux, hangs on
-Windows. `deepcode --help` lists the current flags.
+races). With a positional prompt alone, pass a closed stdin. For a pipe, send EOF when all
+data has been written. The timeout includes this wait. `deepcode --help` lists the current flags.
 ```
 
 ## Use it in CI (GitHub Actions)

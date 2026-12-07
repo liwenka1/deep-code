@@ -151,7 +151,7 @@ deepcode -p "..." --output-format stream-json    # NDJSON 逐事件,与 serve �
 - **审批规则与 CI bot 相同。** 无头运行会拒绝需要弹窗确认的调用，并在 stderr 记录每次拒绝。通过 `--permission-mode default|accept_edits|yolo` 选档，也可以通过 `approval.auto_allow` 或 `DEEP_CODE_APPROVAL_AUTO_ALLOW` 配置预授权。硬拒绝优先。
 - **一个工具都不挂**:`DEEP_CODE_DISABLE_TOOLS=1`(除 `0`/`false`/`off`/`no` 之外的任意非空值)卸载全部工具——workspace、shell、联网、skills、`todo_write` 都不挂,这一轮就是纯聊天:请求里连工具 schema 都没有,模型没有可调的东西,`deepcode doctor` 显示 `tools: enabled=false`。桌宠就是靠它问问题、而不把文件系统交给模型。
 - **退出码**:`0` 完成 / `1` 出错 / `2` 用法错误 / `124` 超时(`--timeout SECS`)/ `130` Ctrl-C。
-- 以程序启动且只传位置参数时，可以用 `Stdio::null()` 或 `stdin=subprocess.DEVNULL` 让 stdin 立即返回 EOF。管道传入的数据会拼在指令下方，以 `--- stdin ---` 分隔。
+- 只有命令行提问时，传入关闭的标准输入（例如 `Stdio::null()` 或 `stdin=subprocess.DEVNULL`）。管道数据读至 EOF，附在指令后的 `--- stdin ---` 标记下。一直敞开的管道受本次运行的超时限制。
 - `--timeout` 从读取 stdin 前开始计时。配置、会话加载、模型和工具执行、结果与诊断输出共用这段时间，默认 900 秒。启动失败会返回一份 JSON 报告或一条 `print.result` 事件。输出管道阻塞至超时时退出码为 `124`。若最后一帧只写出了一部分，输出到此结束。
 - 单发同样落会话:stderr 会给出 id,随时 `deepcode -c` 进 TUI 接着这条线聊。启动时若无法保存会话，命令会在发送模型请求前以 `1` 退出。历史记录会在接近存储上限时压缩;若最终保存仍失败,报告返回 `status: "error"`、退出码为 `1`,并保留上一次有效快照。
 
@@ -175,7 +175,6 @@ deepcode -p "..." --output-format stream-json    # NDJSON 逐事件,与 serve �
 - **按 `status` 判定,不要看退出码**:被取消的一轮退出码是 `1` 而不是 `124`——退出码说的是进程怎么结束,`status` 说的才是这一轮发生了什么。退出码见上面的无头小节。
 - **包装器里绝不要用 `-c`**:它的含义是"*本工作区*最新的会话",两个调用并发抢它会互相认领对方的线程。用默认的 `--new` 起步,存下 `session_id`,再用 `--resume <id>` 续。
 - **`denied_approvals > 0` 不是"答案不好"**:有工具因为没人在场批准而被拒绝,重试会以同样方式失败——要么放宽 `--permission-mode` / `approval.auto_allow`,要么把这个拒绝报出去。
-- **spawn 时关掉 stdin**——见上一条:继承但空闲的管道在 macOS/Linux 上白等 2 秒,在 Windows 上挂住。
 - `telemetry` 也会跟着输出,但那是诊断用的 blob,不属于这份契约。
 
 #### 跨日交接与验证
@@ -197,8 +196,8 @@ Calling deep-code headless: spawn `deepcode -p "<instruction>" --timeout 300 --o
 and branch on `.status`. `.result` is the answer; `.error` says why when it is not "finished".
 `.denied_approvals > 0` means a tool was refused for want of a human — do not retry, fix the
 permission posture. Start with `--new` and keep `.session_id`; never `-c` (workspace-wide latest,
-races). Close stdin when spawning: an idle inherited pipe costs 2s on macOS/Linux, hangs on
-Windows. `deepcode --help` lists the current flags.
+races). With a positional prompt alone, pass a closed stdin. For a pipe, send EOF when all
+data has been written. The timeout includes this wait. `deepcode --help` lists the current flags.
 ```
 
 ## 在 CI 里用(GitHub Actions)

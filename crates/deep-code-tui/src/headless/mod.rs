@@ -220,15 +220,10 @@ async fn prepare_print(
     diagnostics: &Diagnostics,
     interrupted_token: &CancellationToken,
 ) -> Result<(String, deep_code_agent::LaunchedRuntime), StartupError> {
-    let has_positional = args
-        .prompt
-        .as_deref()
-        .is_some_and(|text| !text.trim().is_empty());
-    let piped = crate::startup::blocking_io(interrupted_token, move || {
-        input::read_piped_stdin(has_positional)
-    })
-    .await
-    .map_err(|_| StartupError::Interrupted)?;
+    let piped = crate::startup::blocking_io(interrupted_token, input::read_piped_stdin)
+        .await
+        .map_err(|_| StartupError::Interrupted)?
+        .map_err(|error| StartupError::Failed(format!("cannot read stdin: {error}")))?;
     let prompt =
         input::compose_prompt(args.prompt.as_deref(), piped.as_deref()).ok_or_else(|| {
             StartupError::Usage(format!(
