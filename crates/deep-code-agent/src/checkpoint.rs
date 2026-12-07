@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -460,32 +461,46 @@ fn sanitize_label(label: &str) -> String {
         .collect()
 }
 
-// These paths are also omitted when creating an isolated restore copy.
-fn should_skip(rel: &Path, is_dir: bool) -> bool {
+// Generated directories are omitted when capturing and restoring a project.
+fn skip_generated_dir(rel: &Path, is_dir: bool) -> bool {
     let Some(name) = rel.file_name().and_then(|part| part.to_str()) else {
         return false;
     };
-    // Every traversal prunes a skipped directory before visiting its children.
-    matches!(name, ".git" | ".deep-code")
-        || (is_dir
-            && (SKIP_DIRS.contains(&name)
-                || (rel.parent() == Some(Path::new("")) && SKIP_DIRS_TOP_LEVEL.contains(&name))))
+    is_dir
+        && (SKIP_DIRS.contains(&name)
+            || (rel.parent() == Some(Path::new("")) && SKIP_DIRS_TOP_LEVEL.contains(&name)))
 }
 
-// Old snapshots can contain Turbo cache files. Restore replays those saved entries.
-fn skip_capture(rel: &Path, is_dir: bool) -> bool {
-    should_skip(rel, is_dir) || (is_dir && rel.ends_with(".turbo/cache"))
+fn skip_capture<D: Borrow<Dir>>(
+    rel: &Path,
+    is_dir: bool,
+    parent: impl FnOnce() -> io::Result<D>,
+) -> io::Result<bool> {
+    // Older snapshots can contain Turbo cache files. Restore replays those entries.
+    if skip_generated_dir(rel, is_dir) || (is_dir && rel.ends_with(".turbo/cache")) {
+        return Ok(true);
+    }
+    reserved_entry(rel.file_name().expect("non-root checkpoint entry"), parent)
 }
 
-// These are live store and repository internals, including on case-folding volumes.
-fn restore_reserved(parent: &Dir, name: &std::ffi::OsStr) -> io::Result<bool> {
-    for reserved in [".deep-code", ".git"] {
-        if name == reserved {
-            return Ok(true);
-        }
-        if name.is_ascii() && !name.eq_ignore_ascii_case(reserved) {
-            continue;
-        }
+// A case or Unicode variant is reserved only if it names the same entry on
+// this volume. Open the parent lazily so ordinary names need no extra I/O.
+fn reserved_entry<D: Borrow<Dir>>(
+    name: &std::ffi::OsStr,
+    parent: impl FnOnce() -> io::Result<D>,
+) -> io::Result<bool> {
+    let mut candidates = [".deep-code", ".git"]
+        .into_iter()
+        .filter(|reserved| !name.is_ascii() || name.eq_ignore_ascii_case(reserved))
+        .peekable();
+    match candidates.peek() {
+        None => return Ok(false),
+        Some(&reserved) if name == reserved => return Ok(true),
+        _ => {}
+    }
+    let directory = parent()?;
+    let parent = directory.borrow();
+    for reserved in candidates {
         let reserved = match parent.symlink_metadata(reserved) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -544,7 +559,11 @@ fn copy_tree(
         if rel.as_os_str().is_empty() {
             continue;
         }
-        if skip_capture(rel, entry.file_type().is_dir()) {
+        if skip_capture(rel, entry.file_type().is_dir(), || {
+            crate::pinned_dir::open_canonical(entry.path().parent().expect("non-root entry"))
+        })
+        .map_err(|error| checkpoint_error("inspect snapshot entry", error))?
+        {
             // Prune, don't just `continue`: a bare `continue` still descends.
             // Every snapshot therefore walked all of `node_modules`,
             // `target` and `.git` — and, because snapshots live at

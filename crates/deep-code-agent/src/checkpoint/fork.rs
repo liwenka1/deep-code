@@ -106,9 +106,9 @@ impl WorkspaceCopy<'_> {
                 let name = entry.file_name();
                 let relative = relative.join(&name);
                 let kind = entry.file_type()?;
-                if restore_reserved(&source, &name)?
-                    || restore_reserved(&target, &name)?
-                    || should_skip(&relative, kind.is_dir())
+                if skip_generated_dir(&relative, kind.is_dir())
+                    || reserved_entry(&name, || Ok(&source))?
+                    || reserved_entry(&name, || Ok(&target))?
                 {
                     continue;
                 }

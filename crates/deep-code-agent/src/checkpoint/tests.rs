@@ -85,6 +85,42 @@ fn staging_and_junk_directories_are_neither_listed_nor_restorable() {
 }
 
 #[test]
+fn capture_recognizes_git_and_state_names_using_the_volume_case_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join(".Deep-Code")).unwrap();
+    fs::write(root.join(".Deep-Code/note"), "s").unwrap();
+    fs::create_dir_all(root.join("sub/.GiT")).unwrap();
+    fs::write(root.join("sub/.GiT/note"), "g").unwrap();
+    fs::create_dir(root.join("worktree")).unwrap();
+    fs::write(root.join("worktree/.GiT"), "w").unwrap();
+    fs::write(root.join("file"), "p").unwrap();
+    let state_is_reserved = root.join(".deep-code").exists();
+    let git_is_reserved = root.join("sub/.git").exists();
+    let gitfile_is_reserved = root.join("worktree/.git").exists();
+
+    let store = CheckpointStore::new(root).unwrap();
+    let (id, _) = store.snapshot_created("after_turn").unwrap();
+    let snapshot = store.storage_root.join(id.storage_name());
+    let restored = store.copy_to_tempdir(&id).unwrap();
+    for tree in [snapshot.as_path(), restored.path()] {
+        assert_eq!(fs::read(tree.join("file")).unwrap(), b"p");
+        assert_eq!(tree.join(".Deep-Code/note").exists(), !state_is_reserved);
+        assert_eq!(tree.join("sub/.GiT/note").exists(), !git_is_reserved);
+        assert_eq!(tree.join("worktree/.GiT").exists(), !gitfile_is_reserved);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(
+        reuse::match_previous(&store, &id, &CancellationToken::new()),
+        Some(
+            1 + u64::from(!state_is_reserved)
+                + u64::from(!git_is_reserved)
+                + u64::from(!gitfile_is_reserved)
+        )
+    );
+}
+
+#[test]
 fn snapshot_publishes_atomically() {
     let workspace = tempfile::tempdir().unwrap();
     fs::write(workspace.path().join("note.txt"), "v1").unwrap();

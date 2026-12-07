@@ -104,7 +104,7 @@ fn matching_tree(
             let name = entry.file_name();
             let kind = entry.file_type().ok()?;
             let relative = path.join(&name);
-            if skip_capture(&relative, kind.is_dir()) {
+            if skip_capture(&relative, kind.is_dir(), || Ok(&live)).ok()? {
                 continue;
             }
             visited += 1;
