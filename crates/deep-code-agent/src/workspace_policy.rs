@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -8,6 +8,8 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncEx
 use cap_std::fs::{Dir, OpenOptions};
 
 use crate::tool::ToolError;
+
+mod edit;
 
 /// The directories a session may write to: one primary workspace plus zero or
 /// more extra roots granted explicitly at launch (`--add-dir`).
@@ -116,39 +118,6 @@ impl SafePath {
         let mut contents = String::new();
         file.read_to_string(&mut contents)?;
         Ok(contents)
-    }
-
-    /// Check the opened object before modifying it. A create uses exclusive create,
-    /// so a file supplied by another writer after observation is preserved.
-    pub(crate) fn replace(&self, content: &[u8], expected: Option<&str>) -> std::io::Result<()> {
-        use std::io::{Seek, SeekFrom};
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .follow(FollowSymlinks::No)
-            .nonblock(true);
-        if expected.is_some() {
-            options.read(true);
-        } else {
-            options.create_new(true);
-        }
-        let mut file = self.parent.open_with(&self.leaf, &options)?;
-        if let Some(expected) = expected {
-            if !file.metadata()?.is_file() || hash_reader(&mut file, || false)? != expected {
-                return Err(std::io::Error::other(
-                    "file changed since observation; read_file again and reconcile the current contents",
-                ));
-            }
-            file.seek(SeekFrom::Start(0))?;
-        }
-        file.write_all(content)?;
-        file.set_len(content.len() as u64)?;
-        if !crate::pinned_dir::same_file(&file.metadata()?, &self.no_follow_metadata()?) {
-            return Err(std::io::Error::other(
-                "destination replaced during write; inspect current path before retrying",
-            ));
-        }
-        Ok(())
     }
 }
 
