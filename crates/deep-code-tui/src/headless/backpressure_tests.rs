@@ -335,7 +335,17 @@ fn signals_and_timeout_interrupt_all_stdout_phases() {
             } else {
                 "hi".into()
             };
-            run_turn(args, prompt, launched, &diagnostics, &output, &interrupt).await
+            let budget = PrintBudget::new(args.timeout_secs);
+            run_turn(
+                args,
+                prompt,
+                launched,
+                &diagnostics,
+                &output,
+                &interrupt,
+                budget,
+            )
+            .await
         });
         std::process::exit(code);
     }

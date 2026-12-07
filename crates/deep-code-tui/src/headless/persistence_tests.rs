@@ -73,6 +73,7 @@ async fn storage_pressure_compacts_before_headless_loses_new_messages() {
             &diagnostics,
             &output,
             &token,
+            PrintBudget::new(None),
         )
         .await;
         let report: serde_json::Value = serde_json::from_slice(&out.0.lock().unwrap()).unwrap();
@@ -131,6 +132,7 @@ async fn unsavable_current_turn_returns_an_error_instead_of_success() {
         &diagnostics,
         &output,
         &token,
+        PrintBudget::new(None),
     )
     .await;
     let report: serde_json::Value = serde_json::from_slice(&out.0.lock().unwrap()).unwrap();

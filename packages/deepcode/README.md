@@ -54,8 +54,8 @@ Use `/handoff` in the terminal or `deepcode session handoff <session_id>` in the
   Start with `--new` (the default), keep `session_id`, continue with `--resume <id>`.
 - **`denied_approvals > 0` is not a bad answer**: a tool was refused because no human was there
   to approve it, and a retry fails the same way.
-- **Close stdin when spawning**: an inherited idle pipe costs 2 s on macOS/Linux and hangs on
-  Windows, and `--timeout` does not cover that read.
+- Pass a closed stdin when spawning with a positional prompt alone. Piped input, startup,
+  turn execution, and output delivery all share the `--timeout` budget.
 - **Headless runs have a finite default**: omitting `--timeout` uses a 900-second wall-clock
   ceiling, so an unattended wrapper cannot run forever by accident.
 

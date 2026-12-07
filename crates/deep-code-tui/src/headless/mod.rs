@@ -69,7 +69,29 @@ fn effective_headless_turn_steps(configured: u32) -> u32 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PrintBudget {
+    started: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+}
+
+impl PrintBudget {
+    fn new(timeout_secs: Option<u64>) -> Self {
+        let started = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(effective_headless_timeout_secs(timeout_secs));
+        Self {
+            started,
+            deadline: started.checked_add(timeout),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
 pub async fn run_print(args: PrintArgs) -> i32 {
+    let budget = PrintBudget::new(args.timeout_secs);
     let interrupted = match crate::interrupt::Interrupt::watch() {
         Ok(interrupted) => interrupted,
         Err(_) => return EXIT_FAILURE,
@@ -82,32 +104,55 @@ pub async fn run_print(args: PrintArgs) -> i32 {
         Ok(stdout) => stdout,
         Err(_) => return EXIT_FAILURE,
     };
-    let started = std::time::Instant::now();
-    let (prompt, launched) = match prepare_print(&args, &diagnostics, &interrupted).await {
-        Ok(ready) => ready,
+    let startup = interrupted.child_token();
+    let ready = {
+        let preparing = prepare_print(&args, &diagnostics, &startup);
+        tokio::pin!(preparing);
+        tokio::select! {
+            biased;
+            () = sleep_until(budget.deadline) => {
+                startup.cancel();
+                // Let initialization hand off cleanup of any late runtime.
+                if let Ok((_, launched)) = preparing.await {
+                    tokio::spawn(launched.shutdown());
+                }
+                Err(StartupError::Timeout)
+            }
+            ready = &mut preparing => ready,
+        }
+    };
+    match ready {
+        Ok((prompt, launched)) => {
+            run_turn(
+                args,
+                prompt,
+                launched,
+                &diagnostics,
+                &stdout,
+                &interrupted,
+                budget,
+            )
+            .await
+        }
         Err(error) => {
-            let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_secs(
-                effective_headless_timeout_secs(args.timeout_secs),
-            ));
-            return report_startup_error(
+            report_startup_error(
                 error,
                 args.output,
                 &diagnostics,
                 &stdout,
                 &interrupted,
-                started,
-                deadline,
+                budget,
             )
-            .await;
+            .await
         }
-    };
-    run_turn(args, prompt, launched, &diagnostics, &stdout, &interrupted).await
+    }
 }
 
 enum StartupError {
     Failed(String),
     Usage(String),
     Interrupted,
+    Timeout,
 }
 
 async fn report_startup_error(
@@ -116,10 +161,14 @@ async fn report_startup_error(
     diagnostics: &Diagnostics,
     stdout: &Output,
     interrupted: &CancellationToken,
-    started: std::time::Instant,
-    deadline: Option<std::time::Instant>,
+    budget: PrintBudget,
 ) -> i32 {
     let (code, status, message) = match error {
+        StartupError::Timeout => (
+            EXIT_TIMEOUT,
+            "timeout",
+            "timeout before the turn started".into(),
+        ),
         StartupError::Failed(message) => (EXIT_FAILURE, "error", message),
         StartupError::Usage(message) => (EXIT_USAGE, "error", message),
         StartupError::Interrupted => (
@@ -137,15 +186,15 @@ async fn report_startup_error(
         error: Some(message),
         session_id: None,
         denied_approvals: 0,
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        duration_ms: budget.elapsed_ms(),
         cost: None,
         usage: None,
         telemetry: None,
     };
-    let output = if code == EXIT_INTERRUPT {
+    let output = if matches!(code, EXIT_INTERRUPT | EXIT_TIMEOUT) {
         stdout.cleanup()
     } else {
-        stdout.with_deadline(deadline)
+        stdout.with_deadline(budget.deadline)
     };
     if let Err(error) = output
         .send(&output::encode_report(&report, format, None))
@@ -153,10 +202,15 @@ async fn report_startup_error(
     {
         emit(diagnostics, "output error", &error.to_string());
     }
+    let flush_deadline = if code == EXIT_TIMEOUT {
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(200))
+    } else {
+        budget.deadline
+    };
     tokio::select! {
         biased;
         () = interrupted.cancelled() => EXIT_INTERRUPT,
-        () = sleep_until(deadline) => EXIT_TIMEOUT,
+        () = sleep_until(flush_deadline) => EXIT_TIMEOUT,
         () = diagnostics.flush() => code,
     }
 }
@@ -271,7 +325,7 @@ async fn prepare_print(
         emit(diagnostics, "warning", warning);
     }
     if launched.offline {
-        launched.shutdown().await;
+        tokio::spawn(launched.shutdown());
         return Err(StartupError::Failed(MISSING_KEY.into()));
     }
     if let Some(mode) = args.permission_mode {
@@ -303,7 +357,7 @@ async fn prepare_print(
         () = interrupted_token.cancelled() => true,
         () = diagnostics.flush() => false,
     } {
-        launched.shutdown().await;
+        tokio::spawn(launched.shutdown());
         return Err(StartupError::Interrupted);
     }
 
@@ -317,12 +371,9 @@ async fn run_turn(
     diagnostics: &Diagnostics,
     stdout: &Output,
     interrupted_token: &CancellationToken,
+    budget: PrintBudget,
 ) -> i32 {
-    let started = std::time::Instant::now();
-    // An unrepresentably large timeout degrades to no deadline, never a panic.
-    // Start before the first frame and retain the same budget for the result.
-    let timeout_secs = effective_headless_timeout_secs(args.timeout_secs);
-    let deadline = started.checked_add(std::time::Duration::from_secs(timeout_secs));
+    let deadline = budget.deadline;
     let stdout = stdout.with_deadline(deadline);
     let interruption = interrupted_token.cancelled();
     tokio::pin!(interruption);
@@ -415,7 +466,7 @@ async fn run_turn(
                     }
                     diagnostics.line(format!(
                         "timeout after {}s: cancelling the turn…",
-                        timeout_secs
+                        effective_headless_timeout_secs(args.timeout_secs)
                     ));
                     canceller.cancel_turn().await;
                 }
@@ -476,7 +527,7 @@ async fn run_turn(
         error,
         session_id,
         denied_approvals: outcome.denied_approvals,
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        duration_ms: budget.elapsed_ms(),
         cost: outcome
             .telemetry
             .as_ref()
@@ -803,6 +854,7 @@ mod tests {
                 verbose: false,
                 add_dirs: Vec::new(),
             };
+            let budget = PrintBudget::new(args.timeout_secs);
             let result = tokio::time::timeout(
                 Duration::from_secs(3),
                 run_turn(
@@ -812,6 +864,7 @@ mod tests {
                     &diagnostics,
                     &output,
                     &token,
+                    budget,
                 ),
             )
             .await;

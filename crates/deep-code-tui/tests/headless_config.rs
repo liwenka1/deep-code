@@ -95,3 +95,46 @@ fn startup_failures_return_one_report_without_submitting_a_turn() {
         }
     }
 }
+
+#[test]
+fn timeout_includes_a_pipe_that_delivers_data_without_eof() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-code"))
+        .args([
+            "-p",
+            "inspect",
+            "--timeout",
+            "1",
+            "--output-format",
+            "stream-json",
+        ])
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"partial input").unwrap();
+    let limit = Instant::now() + Duration::from_secs(6);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= limit {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("headless process waited for EOF beyond its deadline");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(124), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["item"]["kind"], "print.result");
+    assert_eq!(value["item"]["payload"]["status"], "timeout");
+    assert!(value["item"]["payload"]["duration_ms"].as_u64().unwrap() >= 950);
+    assert!(!workspace.path().join(".deep-code").exists());
+}

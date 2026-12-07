@@ -26,13 +26,9 @@ const STDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// converted lossily — logs are routinely not valid UTF-8, and refusing the
 /// whole run over one byte helps nobody.
 ///
-/// `has_positional` says a positional prompt was ALSO given, which makes stdin
-/// optional extra data rather than the prompt itself. In that case a non-file
-/// stdin that is idle (no data waiting) is skipped instead of blocked on: an
-/// inherited-but-empty pipe otherwise hung `deepcode -p "…"` forever with no
-/// output, and `--timeout` did not help because this read runs before the
-/// deadline is armed. A real pipe with data waiting (`git diff | deepcode -p`)
-/// is still read in full.
+/// With a positional prompt, Unix can skip an idle pipe after a short poll.
+/// Once data arrives the reader consumes it through EOF. The caller enforces
+/// the headless wall-clock deadline while waiting on this blocking worker.
 pub(crate) fn read_piped_stdin(has_positional: bool) -> Option<String> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -69,11 +65,7 @@ fn stdin_has_input_ready() -> bool {
     ready > 0 && (fds.revents & (libc::POLLIN | libc::POLLHUP)) != 0
 }
 
-/// Non-unix: no `poll(2)` here, so keep the historical behavior (read to end).
-/// The idle-pipe hang is a documented residual on Windows headless runs: the
-/// headless section of `README.md` tells wrapper authors to pass `/dev/null`,
-/// and says why `--timeout` cannot cover it — this read runs before the
-/// deadline is armed.
+/// Other platforms read through EOF under the caller's startup deadline.
 #[cfg(not(unix))]
 fn stdin_has_input_ready() -> bool {
     true
