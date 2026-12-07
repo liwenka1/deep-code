@@ -375,117 +375,91 @@ async fn run_turn(
 ) -> i32 {
     let deadline = budget.deadline;
     let stdout = stdout.with_deadline(deadline);
-    let interruption = interrupted_token.cancelled();
-    tokio::pin!(interruption);
-    // stream-json mirrors the SSE contract, including the leading
-    // user.message envelope, so existing jq consumers port over unchanged.
+    let session_id = launched.session_id.clone();
+    let handle = launched.handle.clone();
+    let jobs = launched.job_store.clone();
     let mut emitter =
         matches!(args.output, OutputFormat::StreamJson).then(output::NdjsonEmitter::for_print);
-    if let Some(emitter) = emitter.as_mut() {
-        emitter.manual("user.message", serde_json::json!({
-            "content": deep_code_agent::Content::<deep_code_agent::ImageAsset>::from_text(&prompt)
-        }));
-        if let Err(error) = stdout.send(&emitter.take_pending()).await {
-            launched.shutdown().await;
-            return if interrupted_token.is_cancelled() {
-                EXIT_INTERRUPT
-            } else if deadline_reached(deadline) {
-                diagnostics.line("timeout while writing the initial user.message");
-                EXIT_TIMEOUT
-            } else {
-                emit(diagnostics, "output error", &error.to_string());
-                EXIT_FAILURE
-            };
-        }
-    }
-
-    let handle = launched.handle.clone();
-    let canceller = launched.handle.clone();
-    let verbose = args.verbose;
+    let mut output_abandoned = false;
+    let mut outcome = drive::DriveOutcome::empty(DriveStatus::Cancelled);
     let mut interrupted = false;
     let mut timed_out = false;
-    let output_abandoned = std::cell::Cell::new(false);
-
-    let outcome = {
-        let emitter = &mut emitter;
-        let mut tool_names: HashMap<String, String> = HashMap::new();
-        let mut on_event = async |event: &RuntimeEvent| {
+    let mut shutdown_complete = false;
+    {
+        let turn = async {
             if let Some(emitter) = emitter.as_mut() {
-                emitter.event(event);
+                emitter.manual("user.message", serde_json::json!({
+                    "content": deep_code_agent::Content::<deep_code_agent::ImageAsset>::from_text(&prompt)
+                }));
+                output_abandoned = true;
                 if let Err(error) = stdout.send(&emitter.take_pending()).await {
-                    output_abandoned.set(true);
-                    return Err(error);
+                    return drive::DriveOutcome::empty(DriveStatus::Failed(format!(
+                        "output failed: {error}"
+                    )));
                 }
+                output_abandoned = false;
             }
-            trace_to_stderr(diagnostics, event, verbose, &mut tool_names);
-            Ok(())
-        };
-
-        let turn_started = std::cell::Cell::new(false);
-        let drive = async {
-            turn_started.set(true);
-            drive::drive_to_completion(&handle, prompt.clone(), &mut on_event).await
-        };
-        tokio::pin!(drive);
-        loop {
-            tokio::select! {
-                biased;
-                // Cancel once, then let the driver observe the terminal event
-                // or the cancelled output delivery and finalize the report.
-                () = &mut interruption, if !interrupted => {
-                    interrupted = true;
-                    // An interrupt queued during initialization must win over
-                    // the first poll of the drive (which submits the prompt).
-                    if !turn_started.get() {
-                        break drive::DriveOutcome {
-                            task: None,
-                            status: DriveStatus::Cancelled,
-                            reasoning: String::new(),
-                            usage: None,
-                            telemetry: None,
-                            denied_approvals: 0,
-                        };
-                    }
-                    diagnostics.line("interrupted: cancelling the turn…");
-                    canceller.cancel_turn().await;
+            let mut tool_names = HashMap::new();
+            let mut on_event = async |event: &RuntimeEvent| {
+                if let Some(emitter) = emitter.as_mut() {
+                    emitter.event(event);
+                    // An unfinished write may already have published part of its frame.
+                    output_abandoned = true;
+                    stdout.send(&emitter.take_pending()).await?;
+                    output_abandoned = false;
                 }
-                () = sleep_until(deadline), if deadline.is_some() && !timed_out && !interrupted => {
-                    timed_out = true;
-                    stdout.cancel();
-                    // A deadline already reached before the driver's first
-                    // poll must not submit a fresh, uncancelled turn afterwards.
-                    if !turn_started.get() {
-                        break drive::DriveOutcome {
-                            task: None,
-                            status: DriveStatus::Cancelled,
-                            reasoning: String::new(),
-                            usage: None,
-                            telemetry: None,
-                            denied_approvals: 0,
-                        };
-                    }
-                    diagnostics.line(format!(
-                        "timeout after {}s: cancelling the turn…",
-                        effective_headless_timeout_secs(args.timeout_secs)
-                    ));
-                    canceller.cancel_turn().await;
-                }
-                outcome = &mut drive => break outcome,
+                trace_to_stderr(diagnostics, event, args.verbose, &mut tool_names);
+                Ok(())
+            };
+            drive::drive_to_completion(&handle, prompt, &mut on_event).await
+        };
+        let completing = async {
+            // Cleanup may poll this future for the first time after cancellation.
+            if !interrupted_token.is_cancelled() && !deadline_reached(deadline) {
+                outcome = turn.await;
+            }
+            launched.shutdown().await;
+            shutdown_complete = true;
+        };
+        tokio::pin!(completing);
+        tokio::select! {
+            biased;
+            () = interrupted_token.cancelled() => interrupted = true,
+            () = sleep_until(deadline) => timed_out = true,
+            () = &mut completing => {}
+        }
+        if interrupted || timed_out {
+            diagnostics.line(if interrupted {
+                "interrupted: cancelling the turn".into()
+            } else {
+                format!(
+                    "timeout after {}s: cancelling the turn",
+                    effective_headless_timeout_secs(args.timeout_secs)
+                )
+            });
+            // A terminal event and shutdown can both wait on the same pending save.
+            // Give tools time to stop and the last save a chance, even on a signal,
+            // without coupling process exit to a filesystem lock being released.
+            let cleanup = async {
+                jobs.shutdown();
+                handle.cancel_turn().await;
+                completing.await;
+            };
+            if tokio::time::timeout(std::time::Duration::from_millis(250), cleanup)
+                .await
+                .is_err()
+            {
+                diagnostics.line("shutdown did not finish; the final session save is unconfirmed");
             }
         }
-    };
-
-    // Shut down tools and flush the final save before declaring success or
-    // waiting for a final consumer that may never read again.
-    let session_id = launched.session_id.clone();
-    launched.shutdown().await;
+    }
     let save_error = handle
         .last_save_error()
         .map(|error| format!("session could not be saved: {error}"));
     // Output delivery can observe its deadline before the driver's timer arm.
     timed_out |= deadline_reached(deadline);
     interrupted |= interrupted_token.is_cancelled();
-    let drive_status = if timed_out || (output_abandoned.get() && interrupted) {
+    let drive_status = if timed_out || interrupted {
         if let Some(error) = &save_error {
             emit(diagnostics, "error", error);
         }
@@ -548,12 +522,13 @@ async fn run_turn(
     }
     let bytes = output::encode_report(&report, args.output, emitter);
     // Never append a new JSON envelope after cancelling a partial frame.
-    let delivered = if output_abandoned.get() {
+    let delivered = if output_abandoned {
         Ok(())
     } else {
         final_stdout.send(&bytes).await
     };
     if let Some(session_id) = &report.session_id
+        && shutdown_complete
         && save_error.is_none()
     {
         diagnostics.line(format!(

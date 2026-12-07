@@ -154,3 +154,62 @@ async fn unsavable_current_turn_returns_an_error_instead_of_success() {
     assert!(stderr.contains("session could not be saved"));
     assert!(!stderr.contains("continue interactively"));
 }
+
+#[tokio::test]
+async fn a_busy_session_store_cannot_hold_exit_past_the_deadline_or_interrupt() {
+    use std::time::Duration;
+
+    for interrupt in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let launched = launch_runtime(
+            &AgentConfig::builtin(),
+            workspace.path().to_path_buf(),
+            None,
+        )
+        .unwrap();
+        assert!(launched.offline);
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(workspace.path().join(".deep-code/sessions/.store.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+
+        let token = CancellationToken::new();
+        let out = Capture::default();
+        let output = Output::new(out.clone(), &token.child_token()).unwrap();
+        let diagnostics = Diagnostics::new(std::io::sink()).unwrap();
+        let mut args = args();
+        args.timeout_secs = Some(if interrupt { 60 } else { 1 });
+        let budget = PrintBudget::new(args.timeout_secs);
+        if interrupt {
+            let token = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                token.cancel();
+            });
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_turn(
+                args,
+                "hello".into(),
+                launched,
+                &diagnostics,
+                &output,
+                &token,
+                budget,
+            ),
+        )
+        .await;
+        drop(lock);
+        let (status, code) = if interrupt {
+            ("cancelled", EXIT_INTERRUPT)
+        } else {
+            ("timeout", EXIT_TIMEOUT)
+        };
+        assert_eq!(result.expect("exit waited for the store lock"), code);
+        let report: serde_json::Value = serde_json::from_slice(&out.0.lock().unwrap()).unwrap();
+        assert_eq!(report["status"], status);
+    }
+}

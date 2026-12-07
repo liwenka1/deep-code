@@ -88,10 +88,6 @@ impl Output {
         }
     }
 
-    pub fn cancel(&self) {
-        self.interrupted.cancel();
-    }
-
     /// After terminal cleanup, BufWriter/ratatui destructors must not retry
     /// stale frames or print their own synchronous error messages to stderr.
     pub fn discard_terminal_writes(&self) {

@@ -34,6 +34,19 @@ pub(crate) struct DriveOutcome {
     pub denied_approvals: u32,
 }
 
+impl DriveOutcome {
+    pub(super) fn empty(status: DriveStatus) -> Self {
+        Self {
+            status,
+            task: None,
+            reasoning: String::new(),
+            usage: None,
+            telemetry: None,
+            denied_approvals: 0,
+        }
+    }
+}
+
 /// Drive one turn to a terminal state. Every event is offered to `on_event`
 /// (for NDJSON mirroring / verbose trace) before this loop interprets it.
 pub(crate) async fn drive_to_completion(
@@ -41,14 +54,9 @@ pub(crate) async fn drive_to_completion(
     prompt: String,
     on_event: &mut impl AsyncFnMut(&RuntimeEvent) -> std::io::Result<()>,
 ) -> DriveOutcome {
-    let mut outcome = DriveOutcome {
-        task: None,
-        status: DriveStatus::Incomplete("turn event stream ended without a terminal event".into()),
-        reasoning: String::new(),
-        usage: None,
-        telemetry: None,
-        denied_approvals: 0,
-    };
+    let mut outcome = DriveOutcome::empty(DriveStatus::Incomplete(
+        "turn event stream ended without a terminal event".into(),
+    ));
 
     let mut events = runtime.start_turn(prompt).await;
     while let Some(event) = events.recv().await {
