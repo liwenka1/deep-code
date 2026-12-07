@@ -138,3 +138,48 @@ fn timeout_includes_a_pipe_that_delivers_data_without_eof() {
     assert!(value["item"]["payload"]["duration_ms"].as_u64().unwrap() >= 950);
     assert!(!workspace.path().join(".deep-code").exists());
 }
+
+#[test]
+fn an_unwritable_session_store_fails_before_contacting_the_provider() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = home.path().join(".deep-code");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            "[provider]\nbase_url = \"http://{}\"\n",
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let state = workspace.path().join(".deep-code");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("sessions"), "occupied").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_deep-code"))
+        .args(["-p", "inspect", "--output-format", "json", "--timeout", "5"])
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("DEEPSEEK_API_KEY", "local-test-key")
+        .env("DEEP_CODE_MODEL", "deepseek-flash")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert_eq!(report["status"], "error");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("session persistence unavailable")
+    );
+    assert!(report.get("session_id").is_none());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

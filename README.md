@@ -148,7 +148,7 @@ deepcode -p "..." --output-format stream-json    # NDJSON, same envelopes as the
 - **Exit codes**: `0` finished / `1` error / `2` usage / `124` timeout (`--timeout SECS`) / `130` Ctrl-C.
 - When spawning a process with only a positional prompt, pass `Stdio::null()` or `stdin=subprocess.DEVNULL` so stdin reaches EOF immediately. Piped data follows the instruction under a `--- stdin ---` marker.
 - `--timeout` gives stdin, configuration, session loading, model and tool execution, and output delivery one wall-clock budget. The default is 900 seconds. Startup failures produce a JSON report or a single `print.result` envelope. A blocked output pipe exits with code `124`. A partially written JSON frame is the last frame on that pipe.
-- One-shot runs persist a session too: stderr prints the id, and `deepcode -c` picks the thread up interactively any time. History compacts before reaching the storage limits. If the final save still fails, the report has `status: "error"` and the process exits `1`; the last valid snapshot is retained.
+- One-shot runs persist a session too: stderr prints the id, and `deepcode -c` picks the thread up interactively any time. If session storage is unavailable at startup, the command exits `1` before sending the prompt to the model. History compacts before reaching the storage limits. If the final save still fails, the report has `status: "error"` and the process exits `1`; the last valid snapshot is retained.
 
 ### Driving it from another program
 

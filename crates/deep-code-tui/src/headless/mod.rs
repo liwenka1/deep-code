@@ -328,6 +328,13 @@ async fn prepare_print(
         tokio::spawn(launched.shutdown());
         return Err(StartupError::Failed(MISSING_KEY.into()));
     }
+    if launched.session_id.is_none() {
+        let reason = launched.warnings.join("; ");
+        tokio::spawn(launched.shutdown());
+        return Err(StartupError::Failed(format!(
+            "headless mode requires a saved session: {reason}"
+        )));
+    }
     if let Some(mode) = args.permission_mode {
         launched.permission_mode.set(mode);
         if mode == PermissionMode::Yolo {
