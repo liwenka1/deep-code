@@ -104,7 +104,10 @@ pub enum RunMode {
         /// Extra writable roots (`--add-dir`, repeatable), canonical.
         add_dirs: Vec<PathBuf>,
     },
-    Print(PrintArgs),
+    Print {
+        args: PrintArgs,
+        usage_error: Option<String>,
+    },
     Github(GithubCommand),
     Doctor {
         json: bool,
@@ -225,113 +228,106 @@ pub fn parse_args() -> CliArgs {
 /// The prompt is positional (before or after the flags); with none, stdin is
 /// the prompt. `-r`/`--resume` without an id is rejected here: the picker is
 /// interactive and headless must never block on a keyboard.
-fn parse_print_args(mut args: Vec<String>) -> CliArgs {
-    let prog = program_name();
-    let usage = format!("Usage: {prog} -p {}", print_flag_groups());
-
-    let mut prompt: Option<String> = None;
-    let mut intent = StartupIntent::New;
-    let mut output = OutputFormat::Text;
-    let mut permission_mode = None;
-    let mut timeout_secs = None;
-    let mut verbose = false;
-    let mut add_dirs: Vec<PathBuf> = Vec::new();
-
-    while let Some(arg) = args.first().cloned() {
-        args.remove(0);
-        match arg.as_str() {
-            "-p" | "--print" => {}
-            "--new" => intent = StartupIntent::New,
-            "--continue" | "-c" => intent = StartupIntent::ContinueLatest,
-            "--resume" | "-r" => {
-                if let Some(id) = args.first().cloned()
-                    && !id.starts_with('-')
-                {
-                    args.remove(0);
-                    intent = StartupIntent::ResumeId(id);
-                } else {
-                    eprintln!(
-                        "--resume needs an explicit session id in headless mode (the picker is interactive)"
-                    );
-                    std::process::exit(2);
-                }
-            }
-            value if value.starts_with("--resume=") => {
-                let id = value.trim_start_matches("--resume=");
-                if id.is_empty() {
-                    eprintln!(
-                        "--resume needs an explicit session id in headless mode (the picker is interactive)"
-                    );
-                    std::process::exit(2);
-                }
-                intent = StartupIntent::ResumeId(id.to_string());
-            }
-            "--output-format" => {
-                let value = require_value(&mut args, "--output-format");
-                output = OutputFormat::parse(&value).unwrap_or_else(|| {
-                    eprintln!(
-                        "Invalid --output-format '{value}'. Use 'text', 'json', or 'stream-json'."
-                    );
-                    std::process::exit(2);
-                });
-            }
-            "--permission-mode" => {
-                let value = require_value(&mut args, "--permission-mode");
-                permission_mode = Some(PermissionMode::parse(&value).unwrap_or_else(|| {
-                    eprintln!(
-                        "Invalid --permission-mode '{value}'. Use 'default', 'accept_edits', or 'yolo'."
-                    );
-                    std::process::exit(2);
-                }));
-            }
-            "--timeout" => {
-                let value = require_value(&mut args, "--timeout");
-                timeout_secs = Some(
-                    value
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|secs| *secs > 0)
-                        .unwrap_or_else(|| {
-                            eprintln!("Invalid --timeout value '{value}' (whole seconds > 0)");
-                            std::process::exit(2);
-                        }),
-                );
-            }
-            "--verbose" => verbose = true,
-            "--add-dir" => {
-                let value = require_value(&mut args, "--add-dir");
-                push_add_dir(&mut add_dirs, &value);
-            }
-            value if value.starts_with("--add-dir=") => {
-                push_add_dir(&mut add_dirs, value.trim_start_matches("--add-dir="));
-            }
-            other if !other.starts_with('-') => {
-                if prompt.is_some() {
-                    eprintln!("More than one prompt argument. Quote the prompt: -p \"…\"");
-                    eprintln!("{usage}");
-                    std::process::exit(2);
-                }
-                prompt = Some(other.to_string());
-            }
-            other => {
-                eprintln!("Unknown print argument '{other}'.");
-                eprintln!("{usage}");
-                std::process::exit(2);
-            }
+fn parse_print_args(args: Vec<String>) -> CliArgs {
+    let mut print = PrintArgs {
+        prompt: None,
+        intent: StartupIntent::New,
+        output: OutputFormat::Text,
+        permission_mode: None,
+        timeout_secs: None,
+        verbose: false,
+        add_dirs: Vec::new(),
+    };
+    let mut args = args.into_iter().peekable();
+    let mut usage_error = None;
+    // Keep the first diagnostic while resolving output and timeout flags
+    // that may follow it. The headless reporter owns both streams and exit.
+    while let Some(arg) = args.next() {
+        if let Err(message) = parse_print_option(&arg, &mut args, &mut print) {
+            usage_error.get_or_insert(message);
         }
     }
-
     CliArgs {
-        mode: RunMode::Print(PrintArgs {
-            prompt,
-            intent,
-            output,
-            permission_mode,
-            timeout_secs,
-            verbose,
-            add_dirs,
-        }),
+        mode: RunMode::Print {
+            args: print,
+            usage_error,
+        },
     }
+}
+
+fn parse_print_option(
+    arg: &str,
+    args: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+    print: &mut PrintArgs,
+) -> Result<(), String> {
+    let mut value = || {
+        args.next_if(|value| {
+            !value.starts_with("--") && !matches!(value.as_str(), "-p" | "-r" | "-c")
+        })
+        .ok_or_else(|| format!("Missing value for {arg}"))
+    };
+    const RESUME_ID: &str =
+        "--resume needs an explicit session id in headless mode (the picker is interactive)";
+    match arg {
+        "-p" | "--print" => {}
+        "--new" => print.intent = StartupIntent::New,
+        "--continue" | "-c" => print.intent = StartupIntent::ContinueLatest,
+        "--resume" | "-r" => {
+            let id = args
+                .next_if(|value| !value.starts_with('-'))
+                .ok_or(RESUME_ID)?;
+            print.intent = StartupIntent::ResumeId(id);
+        }
+        value if value.starts_with("--resume=") => {
+            let id = &value["--resume=".len()..];
+            if id.is_empty() {
+                return Err(RESUME_ID.into());
+            }
+            print.intent = StartupIntent::ResumeId(id.into());
+        }
+        "--output-format" => {
+            let value = value()?;
+            print.output = OutputFormat::parse(&value).ok_or_else(|| {
+                format!("Invalid --output-format '{value}'. Use 'text', 'json', or 'stream-json'.")
+            })?;
+        }
+        "--permission-mode" => {
+            let value = value()?;
+            print.permission_mode = Some(PermissionMode::parse(&value).ok_or_else(|| {
+                format!(
+                    "Invalid --permission-mode '{value}'. Use 'default', 'accept_edits', or 'yolo'."
+                )
+            })?);
+        }
+        "--timeout" => {
+            let value = value()?;
+            print.timeout_secs =
+                Some(value.parse().ok().filter(|secs| *secs > 0).ok_or_else(|| {
+                    format!("Invalid --timeout value '{value}' (whole seconds > 0)")
+                })?);
+        }
+        "--verbose" => print.verbose = true,
+        "--add-dir" => collect_add_dir(&mut print.add_dirs, &value()?)?,
+        value if value.starts_with("--add-dir=") => {
+            collect_add_dir(&mut print.add_dirs, &value["--add-dir=".len()..])?;
+        }
+        value if !value.starts_with('-') && print.prompt.is_none() => {
+            print.prompt = Some(value.to_string());
+        }
+        other => {
+            let message = if other.starts_with('-') {
+                format!("Unknown print argument '{other}'.")
+            } else {
+                "More than one prompt argument. Quote the prompt: -p \"…\"".into()
+            };
+            return Err(format!(
+                "{message} Usage: {} -p {}",
+                program_name(),
+                print_flag_groups()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Why a directory a human offered as a write grant cannot become one.
@@ -384,25 +380,27 @@ pub(crate) fn resolve_grant_dir(candidate: &Path) -> Result<PathBuf, GrantDirErr
 
 /// Resolve and collect one `--add-dir` grant (see [`resolve_grant_dir`]).
 fn push_add_dir(add_dirs: &mut Vec<PathBuf>, raw: &str) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        eprintln!("--add-dir needs a directory path");
+    if let Err(message) = collect_add_dir(add_dirs, raw) {
+        eprintln!("{message}");
         std::process::exit(2);
     }
-    let canonical = match resolve_grant_dir(Path::new(trimmed)) {
-        Ok(path) => path,
-        Err(GrantDirError::Unresolvable(error)) => {
-            eprintln!("--add-dir {trimmed} cannot be resolved: {error}");
-            std::process::exit(2);
+}
+
+fn collect_add_dir(add_dirs: &mut Vec<PathBuf>, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--add-dir needs a directory path".into());
+    }
+    let canonical = resolve_grant_dir(Path::new(trimmed)).map_err(|error| match error {
+        GrantDirError::Unresolvable(error) => {
+            format!("--add-dir {trimmed} cannot be resolved: {error}")
         }
-        Err(GrantDirError::NotADirectory) => {
-            eprintln!("--add-dir {trimmed} is not a directory");
-            std::process::exit(2);
-        }
-    };
+        GrantDirError::NotADirectory => format!("--add-dir {trimmed} is not a directory"),
+    })?;
     if !add_dirs.contains(&canonical) {
         add_dirs.push(canonical);
     }
+    Ok(())
 }
 
 /// Parse the TUI flags (`--new`, `-c`/`--continue`, `-r`/`--resume [id]`) into

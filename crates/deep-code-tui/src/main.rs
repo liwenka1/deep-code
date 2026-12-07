@@ -36,11 +36,14 @@ async fn run() -> anyhow::Result<()> {
         RunMode::Tui { intent, add_dirs } => {
             std::process::exit(run_tui(intent, add_dirs).await);
         }
-        RunMode::Print(print_args) => {
+        RunMode::Print {
+            args: print_args,
+            usage_error,
+        } => {
             // Exit code is part of the headless contract (0 ok / 1 error /
             // 2 usage / 124 timeout / 130 interrupt), so bypass `?`-style
             // error mapping and exit explicitly.
-            let code = headless::run_print(print_args).await;
+            let code = headless::run_print(print_args, usage_error).await;
             std::process::exit(code);
         }
         RunMode::Github(command) => std::process::exit(github::run(command)),

@@ -184,7 +184,10 @@ fn print_args_carry_add_dirs() {
         dir.path().to_string_lossy().into_owned(),
     ]);
     match parsed.mode {
-        RunMode::Print(print_args) => {
+        RunMode::Print {
+            args: print_args,
+            usage_error: None,
+        } => {
             assert_eq!(
                 print_args.add_dirs,
                 vec![dir.path().canonicalize().unwrap()]
@@ -275,7 +278,10 @@ fn parse_doctor_json_flag() {
 fn print_args(args: &[&str]) -> PrintArgs {
     let parsed = parse_print_args(args.iter().map(|s| (*s).to_string()).collect());
     match parsed.mode {
-        RunMode::Print(print) => print,
+        RunMode::Print {
+            args: print,
+            usage_error: None,
+        } => print,
         other => panic!("expected Print, got {other:?}"),
     }
 }

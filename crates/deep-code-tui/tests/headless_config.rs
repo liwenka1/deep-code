@@ -239,3 +239,57 @@ fn stdin_read_errors_are_reported_before_running_the_positional_prompt() {
             .contains("cannot read stdin")
     );
 }
+
+#[test]
+fn flag_errors_use_the_selected_report_format_in_any_argument_order() {
+    let workspace = tempfile::tempdir().unwrap();
+    for (args, format, error) in [
+        (
+            vec!["--output-format", "json", "--timeout", "0"],
+            "json",
+            "Invalid --timeout",
+        ),
+        (
+            vec!["-r", "--output-format", "stream-json"],
+            "stream-json",
+            "explicit session id",
+        ),
+        (
+            vec!["--add-dir", "./missing-root", "--output-format", "json"],
+            "json",
+            "cannot be resolved",
+        ),
+        (
+            vec!["--permission-mode", "--output-format", "json"],
+            "json",
+            "Missing value",
+        ),
+        (vec!["--bogus"], "text", "Unknown print argument"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_deep-code"))
+            .arg("-p")
+            .arg("inspect")
+            .args(args)
+            .current_dir(workspace.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+        if format == "text" {
+            assert!(output.stdout.is_empty());
+        } else {
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let report = if format == "stream-json" {
+                assert_eq!(value["item"]["kind"], "print.result");
+                &value["item"]["payload"]
+            } else {
+                &value
+            };
+            assert_eq!(report["status"], "error");
+            assert!(report["error"].as_str().unwrap().contains(error));
+            assert!(report.get("session_id").is_none());
+        }
+    }
+    assert!(!workspace.path().join(".deep-code").exists());
+}

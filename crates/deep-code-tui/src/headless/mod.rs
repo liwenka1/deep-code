@@ -90,7 +90,7 @@ impl PrintBudget {
     }
 }
 
-pub async fn run_print(args: PrintArgs) -> i32 {
+pub async fn run_print(args: PrintArgs, usage_error: Option<String>) -> i32 {
     let budget = PrintBudget::new(args.timeout_secs);
     let interrupted = match crate::interrupt::Interrupt::watch() {
         Ok(interrupted) => interrupted,
@@ -105,7 +105,9 @@ pub async fn run_print(args: PrintArgs) -> i32 {
         Err(_) => return EXIT_FAILURE,
     };
     let startup = interrupted.child_token();
-    let ready = {
+    let ready = if let Some(message) = usage_error {
+        Err(StartupError::Usage(message))
+    } else {
         let preparing = prepare_print(&args, &diagnostics, &startup);
         tokio::pin!(preparing);
         tokio::select! {
@@ -877,19 +879,22 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let code = runtime.block_on(run_print(PrintArgs {
-                prompt: Some("must not start a turn".to_string()),
-                intent: if intent == "continue" {
-                    StartupIntent::ContinueLatest
-                } else {
-                    StartupIntent::New
+            let code = runtime.block_on(run_print(
+                PrintArgs {
+                    prompt: Some("must not start a turn".to_string()),
+                    intent: if intent == "continue" {
+                        StartupIntent::ContinueLatest
+                    } else {
+                        StartupIntent::New
+                    },
+                    output: OutputFormat::StreamJson,
+                    permission_mode: None,
+                    timeout_secs: None,
+                    verbose: false,
+                    add_dirs: Vec::new(),
                 },
-                output: OutputFormat::StreamJson,
-                permission_mode: None,
-                timeout_secs: None,
-                verbose: false,
-                add_dirs: Vec::new(),
-            }));
+                None,
+            ));
             // Match main: exit without waiting for blocked initialization I/O.
             std::process::exit(code);
         }

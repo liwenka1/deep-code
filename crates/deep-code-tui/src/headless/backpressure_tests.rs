@@ -63,15 +63,18 @@ fn configuration_error_times_out_when_stderr_is_full() {
             .enable_all()
             .build()
             .unwrap();
-        let code = runtime.block_on(run_print(PrintArgs {
-            prompt: Some("check configuration".into()),
-            intent: StartupIntent::New,
-            output: OutputFormat::Json,
-            permission_mode: None,
-            timeout_secs: Some(1),
-            verbose: false,
-            add_dirs: Vec::new(),
-        }));
+        let code = runtime.block_on(run_print(
+            PrintArgs {
+                prompt: Some("check configuration".into()),
+                intent: StartupIntent::New,
+                output: OutputFormat::Json,
+                permission_mode: None,
+                timeout_secs: Some(1),
+                verbose: false,
+                add_dirs: Vec::new(),
+            },
+            None,
+        ));
         std::process::exit(code);
     }
 
@@ -124,19 +127,22 @@ fn signals_interrupt_blocked_diagnostics_and_cancel_notices() {
             .enable_all()
             .build()
             .unwrap();
-        let code = runtime.block_on(run_print(PrintArgs {
-            prompt: Some("must not start a turn".into()),
-            intent: if phase == "final_flush" {
-                StartupIntent::ResumeId("!".repeat(8192))
-            } else {
-                StartupIntent::ContinueLatest
+        let code = runtime.block_on(run_print(
+            PrintArgs {
+                prompt: Some("must not start a turn".into()),
+                intent: if phase == "final_flush" {
+                    StartupIntent::ResumeId("!".repeat(8192))
+                } else {
+                    StartupIntent::ContinueLatest
+                },
+                output: OutputFormat::StreamJson,
+                permission_mode: None,
+                timeout_secs: None,
+                verbose: false,
+                add_dirs: Vec::new(),
             },
-            output: OutputFormat::StreamJson,
-            permission_mode: None,
-            timeout_secs: None,
-            verbose: false,
-            add_dirs: Vec::new(),
-        }));
+            None,
+        ));
         // Match main, including exit while the diagnostic writer is blocked.
         std::process::exit(code);
     }
