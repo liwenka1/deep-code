@@ -6,6 +6,9 @@ Entries marked **Security:** change security-relevant behavior.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+<!-- reviewed-notes:start -->
 - **Security:** Updated `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 - **Breaking:** Removed the `auto` permission mode and its Flash approval requests. The available modes are `default`, `accept_edits`, and `yolo`.
   Press `F2` followed by `F7` to confirm YOLO, or `Shift+Tab` again to return to `default`.
@@ -27,6 +30,29 @@ Entries marked **Security:** change security-relevant behavior.
 - In headless mode, stdin, initialization, turn execution, and output share one timeout. Startup errors produce a JSON report or a final `print.result` event.
 - Parent handoffs include recorded file edits and command results from delegated agents, with references to the child call and parent dispatch.
 - Release builds recover panics caught at the turn and sub-agent boundaries.
+<!-- reviewed-notes:end -->
+
+- Rounds with an unchanged workspace reuse the same snapshot, and the rollback round list marks these shared snapshots.
+- Consecutive rounds capture snapshots faster by reusing already-verified APFS file versions.
+- Snapshot capture warns when the snapshot volume is low on free space, records each snapshot's logical size in the round list, and old checkpoints can be counted on demand and cancelled.
+- New snapshots skip the Turbo cache and remain compatible with restoring historical checkpoints.
+- Restored workspaces preserve resource forks and file data streams.
+- Direct saves and repeated exports also respect the session write lock, and the lock is released promptly when the runtime closes.
+- When re-verification is refused or interrupted, the receipt still shows the last actual exit code, and the receipt for a combined command suggests re-verifying commands individually.
+- Idempotent edits are preserved, and pending re-verification checks are listed by their actual scope.
+- Task handoff reads from the original archive and records the task's intent before dispatching side effects.
+- The Git integration records workspace changes at session start and the work-tree version when a check starts.
+- File overwrites verify the previously read content first, preserving concurrent modifications.
+- The overview and search windows locate source files and alias call sites.
+- Actual checks from a session's tool records are reported to the terminal and scripts.
+- Eval can run the same DeepSeek task against two local versions and compare them, and reports a comparison as inconclusive when the work-tree fingerprint is missing.
+- In headless mode, a resumed session returns only the current round's final answer, and the full piped input is read before the prompt is submitted.
+- Headless exits before sending a model request when the session cannot be saved, and waits a bounded time for the session to flush on cancel or exit. Argument errors also honor the caller's chosen output format.
+- **Security:** The sandbox verifies the system temporary-directory alias when running as root.
+- Paging a job view preserves previously recorded failure lines and logs.
+- Truncated failure output shows line-numbered diagnostics.
+- The CLI exposes an incomplete session status and verifies recovery after a truncated session.
+- Within a turn, the agent hands off early tool batches while preserving the user's original wording, and for test commands whose approval no one can grant it points out a verification path within the original permissions.
 
 ## [0.5.5] - 2026-11-22
 
@@ -496,3 +522,4 @@ Entries marked **Security:** change security-relevant behavior.
 [0.5.3]: https://github.com/liwenka1/deep-code/compare/v0.5.2...v0.5.3
 [0.5.4]: https://github.com/liwenka1/deep-code/compare/v0.5.3...v0.5.4
 [0.5.5]: https://github.com/liwenka1/deep-code/compare/v0.5.3...v0.5.5
+[0.6.0]: https://github.com/liwenka1/deep-code/compare/v0.5.5...v0.6.0

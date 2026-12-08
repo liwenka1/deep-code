@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "deep-code-agent"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "deep-code-eval"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "deep-code-agent",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "deep-code-runtime"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "deep-code-tui"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "arboard",
