@@ -27,6 +27,7 @@ async fn model(
             "length",
         ),
         3 => (json!({"content":"resumed"}), "stop"),
+        4 => (json!({"reasoning_content":"thinking only"}), "stop"),
         _ => panic!("unexpected request"),
     };
     let reply = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
@@ -60,7 +61,7 @@ fn run(home: &Path, workspace: &Path, args: &[&str]) -> Output {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn incomplete_second_request_and_cli_resume_execute_a_non_idempotent_edit_only_once() {
+async fn cli_resumes_preserve_a_single_edit_and_report_each_turns_own_answer() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -126,8 +127,20 @@ async fn incomplete_second_request_and_cli_resume_execute_a_non_idempotent_edit_
     assert_eq!(resumed["result"], "resumed");
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "tick\nEND\n");
 
+    let third = run(
+        home.path(),
+        workspace.path(),
+        &["--resume", id, "-p", "respond with reasoning only"],
+    );
+    let empty: Value = serde_json::from_slice(&third.stdout).unwrap();
+    assert!(third.status.success(), "{empty}");
+    assert_eq!(empty["session_id"], id);
+    assert_eq!(empty["status"], "finished");
+    assert_eq!(empty["reasoning"], "thinking only");
+    assert_eq!(empty["result"], "");
+
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     let history = requests[2]["messages"].as_array().unwrap();
     let calls: Vec<_> = history
         .iter()

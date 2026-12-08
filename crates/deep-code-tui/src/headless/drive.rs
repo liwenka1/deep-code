@@ -7,8 +7,19 @@
 //! permission mode, `approval.auto_allow` — never by a headless-only bypass.
 
 use deep_code_agent::{
-    AgentRuntime, ApprovalDecision, RuntimeEvent, TurnTelemetry, Usage, unattended_denial_note,
+    AgentRuntime, ApprovalDecision, Message, Role, RuntimeEvent, TurnTelemetry, Usage,
+    unattended_denial_note,
 };
+
+/// A completed print turn ends with its final assistant message, even when
+/// the provider supplied only reasoning. Earlier messages belong to history.
+pub(super) fn final_answer(messages: &[Message]) -> String {
+    messages
+        .last()
+        .filter(|message| message.role == Role::Assistant && message.tool_calls.is_empty())
+        .map(|message| message.content.text().trim_end().to_owned())
+        .unwrap_or_default()
+}
 
 /// How the driven turn ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,8 +118,8 @@ pub(crate) async fn drive_to_completion(
 mod tests {
     use super::*;
     use deep_code_agent::{
-        AgentEvent, AgentResult, ChatRequest, FunctionCallDelta, Message, MockEchoTool, Role,
-        ToolCallDelta, ToolRegistry,
+        AgentEvent, AgentResult, ChatRequest, FunctionCallDelta, MockEchoTool, ToolCallDelta,
+        ToolRegistry,
     };
     use std::sync::Mutex as StdMutex;
 
@@ -202,10 +213,7 @@ mod tests {
         assert_eq!(outcome.reasoning, "thinking…");
         assert_eq!(outcome.denied_approvals, 0);
         let messages = runtime.session_messages().await;
-        assert_eq!(
-            deep_code_agent::last_assistant_text(&messages).as_deref(),
-            Some("final answer")
-        );
+        assert_eq!(final_answer(&messages), "final answer");
     }
 
     #[tokio::test]
@@ -234,10 +242,7 @@ mod tests {
         assert_eq!(outcome.denied_approvals, 1);
         assert_eq!(outcome.status, DriveStatus::Finished);
         let messages = runtime.session_messages().await;
-        assert_eq!(
-            deep_code_agent::last_assistant_text(&messages).as_deref(),
-            Some("done")
-        );
+        assert_eq!(final_answer(&messages), "done");
     }
 
     /// The auto-denial the model reads must not claim a human refused it.
@@ -281,21 +286,26 @@ mod tests {
 
     #[test]
     fn final_text_skips_tool_call_shells_and_narration() {
-        let messages = vec![
+        let call = deep_code_agent::ToolCallPayload {
+            id: "look".into(),
+            call_type: "function".into(),
+            function: deep_code_agent::ToolCallFunctionPayload {
+                name: "read_file".into(),
+                arguments: r#"{"path":"note"}"#.into(),
+            },
+        };
+        let mut messages = vec![
             Message::user("do it"),
-            // Narration before a tool call: visible content, but not the answer.
-            Message::assistant_turn("let me look", "", Vec::new()),
-            // Tool-call carrier with empty content must be skipped.
-            Message::assistant_with_tool_calls("", Vec::new()),
-            Message::assistant_turn("the answer\n", "", Vec::new()),
+            Message::assistant_with_tool_calls("let me look", vec![call]),
         ];
-        assert_eq!(
-            deep_code_agent::last_assistant_text(&messages).as_deref(),
-            Some("the answer")
-        );
-        assert_eq!(
-            deep_code_agent::last_assistant_text(&[Message::user("x")]),
-            None
-        );
+        assert_eq!(final_answer(&messages), "");
+        messages.push(Message::tool("look", "file contents"));
+        assert_eq!(final_answer(&messages), "");
+        messages.push(Message::assistant_turn("the answer\n", "", vec![]));
+        assert_eq!(final_answer(&messages), "the answer");
+        messages.push(Message::user("next question"));
+        assert_eq!(final_answer(&messages), "");
+        messages.push(Message::assistant_turn("  \n", "reasoning only", vec![]));
+        assert_eq!(final_answer(&messages), "");
     }
 }

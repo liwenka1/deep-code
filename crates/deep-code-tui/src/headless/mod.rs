@@ -487,12 +487,8 @@ async fn run_turn(
         emit(diagnostics, "error", message);
     }
 
-    // The answer is read from the session, not reassembled from deltas: the
-    // last assistant message with visible content is authoritative and keeps
-    // the narration the model emitted between tool calls out of the result
-    // (see `deep_code_agent::last_assistant_text`).
     let result = if matches!(drive_status, DriveStatus::Finished) {
-        deep_code_agent::last_assistant_text(&handle.session_messages().await).unwrap_or_default()
+        drive::final_answer(&handle.session_messages().await)
     } else {
         String::new()
     };
