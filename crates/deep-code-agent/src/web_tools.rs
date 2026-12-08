@@ -1868,7 +1868,7 @@ mod tests {
             let result = run(
                 &FetchUrlTool::new(zh(), &backend),
                 FetchUrlTool::NAME,
-                json!({ "url": "https://example.com/" }),
+                json!({ "url": "https://doc.rust-lang.org/book/title-page.html" }),
             )
             .await;
             assert_eq!(
@@ -1877,7 +1877,7 @@ mod tests {
                 "{}",
                 result.content
             );
-            assert!(result.content.text().contains("Example Domain"));
+            assert!(result.content.text().contains("Steve Klabnik"));
         })
         .await
         .expect("real web smoke exceeded 90 seconds");
